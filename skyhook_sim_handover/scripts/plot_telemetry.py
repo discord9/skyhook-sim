@@ -15,7 +15,7 @@ def main():
     # 1. 主站端张力对比
     axes[0].plot(base["t"], base["t_hub_kn"], label="Baseline (OFF)", alpha=0.75)
     axes[0].plot(spinal["t"], spinal["t_hub_kn"], label="Spinal Damper (ON)", linewidth=1.8)
-    axes[0].axvline(100.0, color="red", linestyle="--", alpha=0.6, label="Capture Shock")
+    axes[0].axvline(209.4, color="red", linestyle="--", alpha=0.6, label="Capture Shock")
     axes[0].set_ylabel("Hub Tension (kN)")
     axes[0].set_title("Skyhook Capture Shock Response: Baseline vs. Passive Winch Damper")
     axes[0].legend()
@@ -24,14 +24,14 @@ def main():
     # 2. 末端张力对比
     axes[1].plot(base["t"], base["t_tip_kn"], label="Baseline (OFF)", alpha=0.75)
     axes[1].plot(spinal["t"], spinal["t_tip_kn"], label="Spinal Damper (ON)", linewidth=1.8)
-    axes[1].axvline(100.0, color="red", linestyle="--", alpha=0.6)
+    axes[1].axvline(209.4, color="red", linestyle="--", alpha=0.6)
     axes[1].set_ylabel("Tip Tension (kN)")
     axes[1].legend()
     axes[1].grid(True, alpha=0.3)
 
     # 3. 绞盘收放长度
     axes[2].plot(spinal["t"], spinal["l0_m"], color="green", label="Winch Segment L0 (m)")
-    axes[2].axvline(100.0, color="red", linestyle="--", alpha=0.6)
+    axes[2].axvline(209.4, color="red", linestyle="--", alpha=0.6)
     axes[2].set_xlabel("Time (s)")
     axes[2].set_ylabel("L0 Length (m)")
     axes[2].legend()

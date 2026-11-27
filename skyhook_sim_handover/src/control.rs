@@ -1,5 +1,9 @@
 //! 分层控制架构（大脑 + 小脑 + 脊髓）
-//! - 脊髓层 (Spinal, 100 Hz): 主站绞盘无源阻抗阻尼，吸收高频弹性波，免疫模态溢出
+//! - 脊髓层 (Spinal, 100 Hz): 主站绞盘无源阻尼，**只放不收** —— 仅在主站张力超过标称值时
+//!   放线，绞盘注入系绳的机械功率 `P = -T_hub * dl0/dt <= 0`，从物理上保证严格消耗机械能
+//!   （耗散），从而吸收高频弹性波并免疫模态溢出。
+//!   代价：L0 只能在过张力事件后单向增长，且被 `l0_max` 限幅，因此真实飞行器还需要
+//!   一条独立的慢速 re-trim（回绕）回路来收回多放出的绳长。
 //! - 小脑层 (Cerebellum, 1 Hz): 占位接口，用于对接窗口相位微调与前瞻 MPC
 //! - 大脑层 (Brain, 0.01 Hz): 轨道高度维持（切向电推/洛伦兹力等效推力）
 
@@ -10,11 +14,11 @@ pub struct HierarchicalController {
     pub enable_brain: bool,
 
     // 脊髓层参数
-    pub t_nom: f64,          // 标称张力 (N)
-    pub winch_alpha: f64,    // 绞盘导纳系数 (m/s per N)
-    pub max_winch_rate: f64, // 最大收放速率 (m/s)
-    pub l0_min: f64,
-    pub l0_max: f64,
+    pub t_nom: f64,          // 标称张力 (N)；脊髓层仅在 T_hub > t_nom 时动作（此时才放线）
+    pub winch_alpha: f64,    // 绞盘导纳系数 (m/s per N)，仅作用于超出标称的张力
+    pub max_winch_rate: f64, // 最大放线速率 (m/s)（只放不收）
+    pub l0_min: f64,         // L0 下限 (m)；只放不收时仅作为初始值的下界
+    pub l0_max: f64,         // L0 上限 (m)，限幅重放线累计行程
 
     // 大脑层参数
     pub target_altitude: f64,
@@ -36,14 +40,19 @@ impl HierarchicalController {
         }
     }
 
-    /// 脊髓层（快环，每个物理步调用）：无源绞盘阻尼
+    /// 脊髓层（快环，每个物理步调用）：只放不收的无源绞盘阻尼
+    ///
+    /// 仅当主站张力 `t_hub` 超过标称张力 `t_nom` 时放线，因此绞盘注入系绳的机械功率
+    /// `P = -T_hub * dl0/dt <= 0`，严格耗散，不会把能量泵回系统。
+    /// 代价：L0 只能在过张力事件之后单向增长，且被 `l0_max` 限幅；真实飞行器需要
+    /// 一条独立的慢速 re-trim 回路来收回多放出的绳长。
     pub fn update_spinal(&self, sim: &mut Skyhook, dt: f64) {
         if !self.enable_spinal || self.t_nom <= 0.0 {
             return;
         }
         let t_hub = sim.tensions[0];
-        let dl_dt = (self.winch_alpha * (t_hub - self.t_nom))
-            .clamp(-self.max_winch_rate, self.max_winch_rate);
+        let excess = (t_hub - self.t_nom).max(0.0);
+        let dl_dt = (self.winch_alpha * excess).clamp(0.0, self.max_winch_rate);
         sim.rest_len[0] = (sim.rest_len[0] + dl_dt * dt).clamp(self.l0_min, self.l0_max);
     }
 

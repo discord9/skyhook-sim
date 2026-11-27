@@ -75,36 +75,85 @@ pub struct Skyhook {
     pub k: f64,               // 轴向刚度
     pub c: f64,               // 内阻尼
     pub tensions: Vec<f64>,   // 当前各段张力 (N)
+    pub t_nominal: f64,       // 平衡态标称主站张力 (N) - 松弛判据与控制参考
     pub hub_thrust: Vec2,     // 主站外推力 (N) - 慢环控制量
     pub tip_thrust: Vec2,     // 末端微调推力 (N) - 快环控制量
 }
 
 impl Skyhook {
+    /// 构造重力 + 离心自洽的预张紧平衡态（初始条件）。
+    ///
+    /// 旧版把每段都放在原长（零预张力），并让所有节点做绕**主站**的刚体转动
+    /// （`v_orb + omega * dist`）。质心因此多出 311 m/s 的速度（变成椭圆轨道），
+    /// 系绳也被激发起全振幅的轴向呼吸模态（主站张力 0 -> 455 kN，周期约 13 s，
+    /// 顶部段松弛），捕获冲击完全淹没在这个振荡里。
+    ///
+    /// 现在改为真正的平衡态：质心在圆轨道上、整体绕**质心**以 omega 刚体转动；
+    /// 沿系绳用离散动量平衡（重力 - 质心重力 - 离心）逐段累加出张力剖面 T[i]，
+    /// 再反解预拉伸量 `rest_len[i] = seg - T[i] / k`。这样 t=0 时刻各节点残余
+    /// 加速度只剩离散化的高阶小量，捕获冲击才是唯一的激励源。
     pub fn new(cfg: &SkyhookConfig) -> Self {
         let n = cfg.n_segments + 1;
         let seg_len = cfg.total_len / cfg.n_segments as f64;
-        let r_orb = R_EARTH + cfg.altitude;
-        let v_orb = (MU / r_orb).sqrt();
+        let r_hub = R_EARTH + cfg.altitude;
 
-        let origin = Vec2::new(r_orb, 0.0);
-        let mut rel_pos = Vec::with_capacity(n);
-        let mut vel = Vec::with_capacity(n);
+        // 1. 质量分布（与旧版完全一致）
         let mut mass = Vec::with_capacity(n);
-
         for i in 0..n {
-            let dist = i as f64 * seg_len;
-            rel_pos.push(Vec2::new(dist, 0.0));
-            vel.push(Vec2::new(0.0, v_orb + cfg.omega * dist));
-
-            let m = if i == 0 {
+            mass.push(if i == 0 {
                 cfg.hub_mass
             } else if i == n - 1 {
                 cfg.tip_mass
             } else {
                 cfg.tether_mass / (cfg.n_segments - 1) as f64
-            };
-            mass.push(m);
+            });
         }
+        let m_tot: f64 = mass.iter().sum();
+
+        // 2. 质心相对主站的偏移 a（默认配置 = 20.0 km），质心走圆轨道
+        let a = (0..n)
+            .map(|i| mass[i] * (i as f64 * seg_len))
+            .sum::<f64>()
+            / m_tot;
+        let r_cm = r_hub + a;
+        let v_cm = (MU / r_cm).sqrt();
+        let g_cm = MU / (r_cm * r_cm);
+
+        let origin = Vec2::new(r_hub, 0.0);
+        let mut rel_pos = Vec::with_capacity(n);
+        let mut vel = Vec::with_capacity(n);
+        let mut tension_profile = Vec::with_capacity(cfg.n_segments);
+
+        // 3. 从主站向上的张力剖面累加：T_-1 = 0（主站以上没有东西）
+        let mut t_prev = 0.0;
+        for i in 0..n {
+            let s = i as f64 * seg_len; // 沿系绳到主站的距离
+            rel_pos.push(Vec2::new(s, 0.0));
+            // 绕质心的刚体转动 + 质心的圆轨道速度
+            vel.push(Vec2::new(0.0, v_cm + cfg.omega * (s - a)));
+
+            let r_i = r_hub + s;
+            let g_i = MU / (r_i * r_i);
+            let t_next = t_prev
+                + mass[i] * (g_i - g_cm - cfg.omega * cfg.omega * (s - a));
+            if i < cfg.n_segments {
+                tension_profile.push(t_next);
+            }
+            t_prev = t_next;
+        }
+        // 末端之外必须没有残余：这是整个构造的自洽性校验
+        debug_assert!(
+            t_prev.abs() < 100.0,
+            "张力剖面积分末尾残差 {} N，平衡态构造不自洽",
+            t_prev
+        );
+
+        // 4. 由预张力反解各段原长（只能预拉伸，不能预压缩）
+        let rest_len: Vec<f64> = tension_profile
+            .iter()
+            .map(|&t| (seg_len - t / cfg.stiffness_k).max(0.0))
+            .collect();
+        let t_nominal = tension_profile[0];
 
         let mut sim = Self {
             origin,
@@ -112,10 +161,11 @@ impl Skyhook {
             vel,
             acc: vec![Vec2::default(); n],
             mass,
-            rest_len: vec![seg_len; cfg.n_segments],
+            rest_len,
             k: cfg.stiffness_k,
             c: cfg.damping_c,
             tensions: vec![0.0; cfg.n_segments],
+            t_nominal,
             hub_thrust: Vec2::default(),
             tip_thrust: Vec2::default(),
         };
@@ -237,6 +287,7 @@ impl Skyhook {
     }
 
     pub fn has_slack(&self) -> bool {
-        self.tensions.iter().any(|&t| t <= 1e-3)
+        // 低于标称张力 1% 即视为松弛（旧的 1e-3 N 绝对阈值永远不会触发）
+        self.tensions.iter().any(|&t| t < 0.01 * self.t_nominal)
     }
 }

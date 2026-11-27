@@ -1,6 +1,6 @@
-target/
+# build artifacts / generated telemetry / scratch harness
+skyhook_sim_handover/target/
 *.csv
 skyhook_comparison.png
-probe/probe
-probe/cons
-probe/init
+probe/
+.e-agent/

@@ -10,10 +10,11 @@ skyhook_sim_handover/
 ├── HANDOVER.md                # 本交接文档
 ├── src/
 │   ├── main.rs                # 实验入口与 CSV 遥测导出
-│   ├── physics.rs             # 2D 珠簧物理引擎（浮动原点 + Velocity Verlet + 单边张力）
+│   ├── physics.rs             # 2D 珠簧物理引擎（浮动原点 + Velocity Verlet + 单边张力 + 平衡态初始化）
 │   └── control.rs             # 分层控制器（脊髓无源阻尼 + 大脑轨道维持）
 └── scripts/
-    └── plot_telemetry.py      # Python 遥测对比绘图脚本
+    ├── plot_png.py            # 遥测对比绘图（仅 stdlib + Pillow，本机可用）
+    └── plot_telemetry.py      # 同一张图的 matplotlib 版本（需要 pandas/matplotlib）
 ```
 
 ---
@@ -28,14 +29,17 @@ skyhook_sim_handover/
   3. 末端微调推力 $\mathbf{F}_{\text{tip}}$（预留接口，用于对接窗口局部闭环）。
 
 ### 2.2 数值稳定性处理
-1. **浮动原点 (Floating Origin)**：地球半径 $6.371\times 10^6$ m，而单段弹性伸长仅数米。`physics.rs` 每步将原点重定位到节点 0，避免 `f64` 大数吃小数导致的张力噪点。
-2. **单边张力截断**：$T = \max(0, k(d - l_0) + c\dot{d})$，确保系绳只能拉不能推，真实复现松弛（Slack）与鞭抽冲击（Snap Load）。
-3. **辛积分 (Velocity Verlet)**：相比显式欧拉，长期轨道能量和角动量守恒性极佳。
+1. **平衡态初始化**：`Skyhook::new` 直接构造**重力 + 离心自洽**的预张紧平衡态——质心在圆轨道上、整体绕质心以 $\omega$ 刚体转动，沿系绳按离散动量平衡累加出张力剖面 $T_i$，再反解预伸长 $\Delta l_i = T_i/k$。默认配置得到主站 $227.4\ \text{kN}$、末端 $91.0\ \text{kN}$、顶段原长 $9988.6\ \text{m}$。**不要**改回“各段原长 + 绕主站转”的旧初始化：那会让质心多出 $311\ \text{m/s}$（椭圆轨道，远地点 1775 km），并激起全振幅轴向呼吸模态（主站张力 $0 \leftrightarrow 455\ \text{kN}$，周期约 13 s，顶段反复松弛），捕获冲击会被完全淹没。
+2. **浮动原点 (Floating Origin)**：地球半径 $6.371\times 10^6$ m，而单段弹性伸长仅数米。`physics.rs` 每步将原点重定位到节点 0，避免 `f64` 大数吃小数导致的张力噪点。
+3. **单边张力截断**：$T = \max(0, k(d - l_0) + c\dot{d})$，确保系绳只能拉不能推，真实复现松弛（Slack）与鞭抽冲击（Snap Load）。松弛判据为“任一段张力 < 标称主站张力的 1%”。
+4. **辛积分 (Velocity Verlet)**：相比显式欧拉，长期轨道能量和角动量守恒性极佳。当前实现 300 s 内角动量恒定到 12 位有效数字，能量相对漂移 < $10^{-6}$。
 
 ### 2.3 分层控制架构
-* **脊髓层 (`update_spinal`, 100 Hz)**：无源阻抗匹配阻尼 $\dot{l}_0 = \alpha (T_0 - T_{\text{nom}})$。不依赖精确全局模态模型，从物理上保证严格消耗机械能，免疫高频模态溢出（Spillover）。
+* **脊髓层 (`update_spinal`, 100 Hz)**：**只放不收**的无源绞盘阻尼
+  $$\dot{l}_0 = \mathrm{clamp}\big(\alpha \max(T_0 - T_{\text{nom}}, 0),\; 0,\; \dot{l}_{0,\max}\big)$$
+  只在主站张力超过标称值时放线，注入系绳的机械功率 $P = -T_0\dot{l}_0 \le 0$，**严格耗散**，不会像双向律那样在“收绳”半周把能量泵回系统。`t_nom` 取平衡态标称张力（默认 227.4 kN），不要用捕获瞬间的瞬时值。代价：$L_0$ 只能在过张力事件后单向增长（默认一次捕获约 +39 m），由 `l0_max` 兜底，真实飞行器需要一条独立的慢速 re-trim 回路。
 * **小脑层 (待扩展, 1 Hz)**：用于捕获窗口前几十分钟的滚动 MPC，微调目标绳长实现相位对齐。
-* **大脑层 (`update_brain`, 0.01~1 Hz)**：基于活力公式计算质心轨道半长轴误差，施加切向推力恢复轨道高度。
+* **大脑层 (`update_brain`, 0.01~1 Hz)**：基于活力公式计算质心轨道半长轴误差，施加切向推力恢复轨道高度。注意推力预算：捕获 2 t 载荷一次约损失 $31\ \text{m/s}$（半长轴约 −56 km），500 N 上限在 77 t 系统上只有 $6.5\times10^{-3}\ \text{m/s}^2$，补回来要 **约 80 分钟**；因此 300 s 的演示里它与脊髓层曲线几乎重合，这不是 bug，是推力/时间尺度问题。
 
 ---
 
@@ -44,22 +48,38 @@ skyhook_sim_handover/
 ### 运行仿真
 ```bash
 cd skyhook_sim_handover
-cargo run --release
+cargo run --release          # 约 1 s
 ```
-运行完成后，当前目录会生成三个遥测文件：
+运行完成后，当前目录会生成三个遥测文件（列：`t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n`）：
 * `telemetry_baseline.csv`（无控制基线）
 * `telemetry_spinal.csv`（开启脊髓层绞盘无源阻尼）
 * `telemetry_full.csv`（开启脊髓层 + 大脑层轨道维持）
 
+捕获事件固定在设计相位：系绳绕质心转过 $\pi$、绳尖指向地球时（$t = \pi/\omega \approx 209.4\ \text{s}$），投入 2 t 载荷、速度误差 50 m/s。
+
+### 应该看到的数字（回归基线）
+| 量 | 基线 | 脊髓开 | 说明 |
+|---|---|---|---|
+| $T_{\text{hub}}(0)$ | 227.45 kN | 227.45 kN | 平衡态标称张力 |
+| $T_{\text{tip}}(0)$ | 91.00 kN | 91.00 kN | |
+| 捕获前张力波动 | 219.8–227.4 kN | 同左 | 只剩重力梯度随转动相位的 ±1% 纹波 |
+| 质心高度 0→209 s | 520.000 → 519.997 km | 同左 | 圆轨道，不再爬升 |
+| 捕获后 20 s 主站峰值 | 357.9 kN | 343.9 kN | 冲击可见（+57%） |
+| 捕获后 60–80 s | 仍在 200–290 kN 振荡 | 收敛到 238–257 kN | 无源绞盘把模态压下去 |
+| 顶段原长 $L_0$ | 9988.6 m | 9988.6 → 10027.3 m | 只放不收 |
+| 松弛 | 0 s | 0 s | 任何一段低于 1% 标称即计入 |
+
 ### 绘制对比图
 ```bash
+python3 scripts/plot_png.py       # 仅需 Pillow，输出 skyhook_comparison.png
+# 或者，如果环境里有 pandas + matplotlib：
 python3 scripts/plot_telemetry.py
 ```
-将生成 `skyhook_comparison.png`，直观对比主站张力、末端张力在 $t=100\text{ s}$ 捕获冲击后的衰减速度。
 
 ---
 
 ## 4. 下一步演进路线图 (Roadmap)
-1. **3D 扩展**：将 `Vec2` 升级为 `Vec3`，引入面外摆动与跳绳模态（Skip-rope mode），以及地磁场洛伦兹力 $\mathbf{F} = \int I d\mathbf{l} \times \mathbf{B}$。
-2. **小脑层 MPC**：加入目标载荷轨道生成器，利用角动量守恒实现对接窗口相位闭环。
-3. **可视化接入**：可将 `physics.rs` 直接作为库嵌入 Bevy 或前端 WASM Canvas 进行实时渲染。
+1. **大脑层推力预算**：若要在 300 s 内看到轨道维持效果，需要 ~3 kN 级推力（或允许仿真跑 80 分钟以上）；也可以把小脑层做成前瞻 MPC，在捕获前预先抬高轨道。
+2. **3D 扩展**：将 `Vec2` 升级为 `Vec3`，引入面外摆动与跳绳模态（Skip-rope mode），以及地磁场洛伦兹力 $\mathbf{F} = \int I d\mathbf{l} \times \mathbf{B}$。
+3. **小脑层 MPC**：加入目标载荷轨道生成器，利用角动量守恒实现对接窗口相位闭环。
+4. **可视化接入**：可将 `physics.rs` 直接作为库嵌入 Bevy 或前端 WASM Canvas 进行实时渲染。
