@@ -5,7 +5,7 @@
 //!   代价：L0 单向增长，仅被 `l0_max` 限幅。
 //! - 小脑层 (Cerebellum, ~1 Hz): 静默门控的慢速 re-trim，把泄压阀放出的绳长慢慢收回
 //!   `l0_ref`；仍有冲击波/绞盘来回抽动时保持静默。
-//! - 大脑层 (Brain, 0.01 Hz): 轨道高度维持（切向电推/洛伦兹力等效推力）
+//! - 大脑层 (Brain, 0.01 Hz): 半长轴 + 偏心率耦合的切向电推，把轨道拉回目标高度并圆化
 
 use crate::physics::{Skyhook, Vec2, MU, R_EARTH};
 
@@ -31,6 +31,15 @@ pub struct HierarchicalController {
     // 大脑层参数
     pub target_altitude: f64,
     pub max_hub_thrust: f64, // 主站最大电推力 (N)
+    // 半长轴增益 (N per m)：修正平均能量，只在几十圈尺度上把 a 拉回目标。
+    // 这个增益必须足够软：k_a * 误差一旦顶到 ±F_max，推力就被削成方波，±k_e 的调制
+    // 只能分到约 40% 权限，偏心率反而降不下去（实测 k_a=0.05 时 25000 s 后 e 还有
+    // 0.0055、摆动 ±29 km；k_a=0.01 时 e=0.0011、摆动 ±10 km）
+    pub brain_k_a: f64,
+    // 偏心率增益 (N per 单位偏心率，即偏心率向量的径向分量)：近/远地点附近的强主导项，
+    // 直接抵消残余偏心率，比 k_a 大 ~6 个数量级，因为 1 m 的 a 误差不该和 1 个偏心率的
+    // 量级平起平坐；k_a 只负责长期均值微调
+    pub brain_k_e: f64,
 }
 
 impl HierarchicalController {
@@ -53,6 +62,8 @@ impl HierarchicalController {
             t_ripple: 0.0,
             target_altitude,
             max_hub_thrust: 500.0, // 500 N 级大功率电推/电动力等效推力
+            brain_k_a: 0.01,       // N per m of semi-major-axis error（够软，避免把 ±k_e 调制挤掉）
+            brain_k_e: 1.0e5,      // N per unit eccentricity
         }
     }
 
@@ -91,7 +102,18 @@ impl HierarchicalController {
         sim.rest_len[0] -= (self.retrim_rate * dt).min(extra);
     }
 
-    /// 大脑层（慢环，低频调用）：基于质心轨道半长轴误差的切向推力维持
+    /// 大脑层（慢环，低频调用）：半长轴 + 偏心率耦合的切向推力维持
+    ///
+    /// 为什么纯半长轴律不能圆化：`F ∝ (a_target - a)` 沿速度方向施加，而沿迹向推力对
+    /// 偏心率的作用随真近点角变号——在远地点加速会抬高远地点（把近地点留低）从而**增大**
+    /// 偏心率，在近地点加速则**减小**偏心率，两者量级相当、在整圈上几乎抵消。因此旧律只能
+    /// 把平均半径 a 拉回来（464.7 -> 519.7 km），残余偏心率原封不动，质心高度继续上下摆
+    /// ±40 km。
+    ///
+    /// 本律额外引入偏心率向量的径向分量 `e_vec · rhat`（近地点处为 +e，远地点处为 -e）作为
+    /// 前馈：远地点（`e·rhat = -e`）加大推力以抬高近地点，近地点（`e·rhat = +e`）减小推力
+    /// 以压低远地点，两项都朝着压缩偏心率的方向走，于是轨道真正收敛到圆。
+    /// k_e 在近/远地点附近主导，k_a 只负责长期修正平均半长轴。
     pub fn update_brain(&self, sim: &mut Skyhook) {
         if !self.enable_brain {
             sim.hub_thrust = Vec2::default();
@@ -100,17 +122,21 @@ impl HierarchicalController {
         let (cm_pos, cm_vel, _, _) = sim.diagnostics();
         let r = cm_pos.norm();
         let v2 = cm_vel.dot(cm_vel);
-        // 活力公式计算当前半长轴 a
-        let inv_a = 2.0 / r - v2 / MU;
-        let current_a = 1.0 / inv_a;
+        // 活力公式给半长轴
+        let a = 1.0 / (2.0 / r - v2 / MU);
+        // 2D 偏心率向量（指向近地点）：e = (1/mu) * [ (v^2 - mu/r) r - (r.v) v ]
+        let e_vec = cm_pos
+            .scale(v2 - MU / r)
+            .sub(cm_vel.scale(cm_pos.dot(cm_vel)))
+            .scale(1.0 / MU);
+        let rhat = cm_pos.scale(1.0 / r);
         let target_a = R_EARTH + self.target_altitude;
-
-        let err_a = target_a - current_a;
-        let v_norm = v2.sqrt();
-        if v_norm > 1e-6 {
-            let tangent = cm_vel.scale(1.0 / v_norm);
-            let thrust_mag = (err_a * 0.05).clamp(-self.max_hub_thrust, self.max_hub_thrust);
-            sim.hub_thrust = tangent.scale(thrust_mag);
+        // 在远地点 e.rhat = -e（推力加大，抬高近地点）；近地点 e.rhat = +e（推力减小，压低远地点）
+        let f_t = (self.brain_k_a * (target_a - a) - self.brain_k_e * e_vec.dot(rhat))
+            .clamp(-self.max_hub_thrust, self.max_hub_thrust);
+        let vn = v2.sqrt();
+        if vn > 1e-6 {
+            sim.hub_thrust = cm_vel.scale(f_t / vn);
         }
     }
 }

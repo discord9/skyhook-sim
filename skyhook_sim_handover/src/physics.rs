@@ -252,6 +252,23 @@ impl Skyhook {
         self.mass[tip] = new_m;
     }
 
+    /// tip-up 相位判据：主站->末端的单位向量 与 地心->主站的单位向量 的夹角余弦。
+    /// +1 = 末端正指背离地球（tip-up 抛载窗口），-1 = 末端指向地球（捕获窗口）。
+    pub fn tip_radial_alignment(&self) -> f64 {
+        let tip = self.rel_pos.len() - 1;
+        let d = self.rel_pos[tip].sub(self.rel_pos[0]);
+        let r = self.origin;
+        let (dn, rn) = (d.norm(), r.norm());
+        if dn < 1e-9 || rn < 1e-9 { 0.0 } else { d.dot(r) / (dn * rn) }
+    }
+
+    /// tip-up 抛载：载荷带着末端的瞬时速度离开，剩余系绳速度连续、只少掉这部分质量。
+    /// 单边约束下，卸载波会向上游传播，末端张力阶跃下跌。
+    pub fn release_payload(&mut self, payload_mass: f64) {
+        let tip = self.mass.len() - 1;
+        self.mass[tip] = (self.mass[tip] - payload_mass).max(1.0);
+    }
+
     /// 计算系统质心位置、速度、总机械能与总角动量（用于守恒校验与慢环观测）
     pub fn diagnostics(&self) -> (Vec2, Vec2, f64, f64) {
         let n = self.rel_pos.len();

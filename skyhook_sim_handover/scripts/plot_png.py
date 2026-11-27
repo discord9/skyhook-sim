@@ -146,7 +146,8 @@ def plot_panel(image, draw, rect, panel, runs, xlim, fonts, bottom_panel):
     sx = lambda t: x0 + (t - xlim[0]) / (xlim[1] - xlim[0]) * (x1 - x0)
     sy = lambda v: y1 - (v - ylo) / (yhi - ylo) * (y1 - y0)
 
-    xstep = 50 if xlim[1] - xlim[0] <= 400 else 600
+    span = xlim[1] - xlim[0]
+    xstep = 50 if span <= 400 else (600 if span <= 8000 else 2500)
     xticks = list(range(int(xlim[0]), int(xlim[1]) + 1, xstep))
     for value in xticks:
         draw.line([(sx(value), y0), (sx(value), y1)], fill=GRID)
@@ -183,15 +184,21 @@ def main():
     if "a_alt_km" in runs["full"]:  # 慢环的观测量：等效半长轴高度，不受残余偏心率干扰
         panels[3] = ("Orbit Semi-major Axis", "Semi-major axis (km)", "a_alt_km",
                      ("baseline", "spinal", "full"))
+    if MODE != "short":  # 长跑再看瞬时高度摆动和偏心率
+        panels.append(("CM Altitude", "CM altitude (km)", "cm_alt_km",
+                       ("baseline", "spinal", "full")))
+        if "ecc" in runs["full"]:
+            panels.append(("Eccentricity", "e", "ecc", ("baseline", "spinal", "full")))
     fonts = make_fonts()
 
-    image = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
+    height = HEIGHT + (len(panels) - 4) * 150
+    image = Image.new("RGB", (WIDTH, height), BACKGROUND)
     draw = ImageDraw.Draw(image)
-    title = "Skyhook Telemetry Comparison" + (" - long horizon (2 h)" if MODE != "short" else "")
+    title = "Skyhook Telemetry Comparison" + (" - long horizon (25 ks, capture + tip-up release)" if MODE != "short" else "")
     draw_text(draw, WIDTH / 2, 24, title, fonts["title"], INK, "center")
 
     left, right, top, bottom, gap = 112, WIDTH - 46, 96, 62, 52
-    panel_height = (HEIGHT - top - bottom - 3 * gap) // len(panels)
+    panel_height = (height - top - bottom - (len(panels) - 1) * gap) // len(panels)
     times = [t for name in COLORS for t in runs[name]["t"]]
     xlim = (min(times), max(times))
 
@@ -202,7 +209,7 @@ def main():
 
     image.save(OUT)
     print(f"output: {os.path.abspath(OUT)}")
-    print(f"size:   {os.path.getsize(OUT)} bytes ({WIDTH}x{HEIGHT} RGB)")
+    print(f"size:   {os.path.getsize(OUT)} bytes ({WIDTH}x{image.height} RGB)")
 
 
 if __name__ == "__main__":
