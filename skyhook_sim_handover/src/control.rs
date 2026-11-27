@@ -140,3 +140,73 @@ impl HierarchicalController {
         }
     }
 }
+
+/// 小脑层「相位模式」(`--rendezvous` 专用)：用绞盘把系绳的旋转相位锁到计划相位上。
+///
+/// 为什么是绞盘：系绳的旋转相位只由转动惯量决定，快转的系绳没有重力梯度回复力矩
+/// （拍频 `2*(omega-omega_orb)` 上的扰动幅值只有 ~2e-3 rad），所以相位误差一旦存在就
+/// 自己不会消失。收绳（`rest_len[0]` 减小）会提高整体转速、**推进**相位，于是
+/// 「收绳 = 跑到相位前面」；本仿真里整条三角计划的实测增益约 `3.6e-7 rad/(m*s)`
+/// （按 `∫-ΔL dt` 折算），20 deg (0.35 rad) 的追赶量只需要一百多米的有效行程。
+///
+/// 控制律 = 前馈三角形计划 + 相位误差比例项：
+/// - 前馈：窗口前段 `plan_short_frac * t_c` 内以恒定速率收绳 `plan_a` 米；中段用
+///   `(l0_ref - l0) / (t_restore_end - t)` 的直线律归位，在 `t_c - restore_margin`
+///   时刻精确回到 `l0_ref`；末段 `restore_margin` 秒绞盘只留相位反馈。
+///   归位必须精确：`rest_len[0]` 的残差会 1:1 变成末端半径误差，直接计进 miss。
+/// - 反馈：`rate -= k_p * e`。`e = theta_target - theta_tip > 0` 表示系绳落后于计划相位，
+///   需要加速 -> 收绳 -> rate 更负，符号自洽。
+/// - 总速率限幅 ±`max_rate`（默认 0.12 m/s，现有绞盘能力）；行程限幅 ±`trim_limit`。
+pub struct PhaseController {
+    pub l0_ref: f64,          // 段 0 原长标称值（平衡态预拉伸值，m）
+    pub plan_a: f64,          // 前馈三角形计划的收绳幅度 (m)
+    pub plan_short_frac: f64, // 收绳段占交会窗口 [0, t_c] 的比例
+    pub k_p: f64,             // 相位误差比例增益 (m/s per rad)
+    pub max_rate: f64,        // 绞盘速率限幅 (m/s)
+    pub trim_limit: f64,      // 相对 l0_ref 的行程限幅 (m)
+    pub restore_margin: f64,  // 归位在 t_c 之前多少秒完成 (s)，最后这段只留相位反馈
+    pub rate: f64,            // 状态：最近一步实际下发的绞盘速率 (m/s)
+}
+
+impl PhaseController {
+    pub fn new(
+        l0_ref: f64,
+        plan_a: f64,
+        plan_short_frac: f64,
+        k_p: f64,
+        max_rate: f64,
+        trim_limit: f64,
+        restore_margin: f64,
+    ) -> Self {
+        Self {
+            l0_ref,
+            plan_a,
+            plan_short_frac,
+            k_p,
+            max_rate,
+            trim_limit,
+            restore_margin,
+            rate: 0.0,
+        }
+    }
+
+    /// `t` 当前时刻, `t_c` 交会时刻, `phase_err` = theta_target - theta_tip（已归一化到 (-pi, pi]）
+    pub fn update(&mut self, sim: &mut Skyhook, dt: f64, t: f64, t_c: f64, phase_err: f64) {
+        let t_short_end = self.plan_short_frac * t_c;
+        let t_restore_end = t_c - self.restore_margin;
+        let plan_rate = if t < t_short_end {
+            // 前段：匀速收绳，把转速提上去
+            -self.plan_a / t_short_end
+        } else if t < t_restore_end {
+            // 中段：按剩余时间直线归位到 l0_ref（分母 -> 0 时刻正好回到标称值）
+            (self.l0_ref - sim.rest_len[0]) / (t_restore_end - t).max(1.0e-6)
+        } else {
+            // 末段：归位已完成，绞盘只留相位反馈（避免 1/(t_c-t) 在最后一步爆增益）
+            0.0
+        };
+        self.rate = (plan_rate - self.k_p * phase_err).clamp(-self.max_rate, self.max_rate);
+        let lo = self.l0_ref - self.trim_limit;
+        let hi = self.l0_ref + self.trim_limit;
+        sim.rest_len[0] = (sim.rest_len[0] + self.rate * dt).clamp(lo, hi);
+    }
+}

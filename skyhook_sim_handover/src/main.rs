@@ -1,8 +1,9 @@
 mod control;
 mod physics;
 
-use control::HierarchicalController;
+use control::{HierarchicalController, PhaseController};
 use physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
@@ -198,7 +199,495 @@ fn run_experiment(
     );
 }
 
+
+// ============================================================================================
+// 实验三 (--rendezvous)：自由飞行弹道载荷的交会捕获
+// --------------------------------------------------------------------------------------------
+// 场景：载荷在 t_c - T_flight 从 ~100 km 高度起跳（亚轨道弹道），沿纯二体轨迹飞到交会点；
+// 交会点是系绳末端在 t_c（tip-down：末端最低、相对质心最慢）时刻的位置与速度。
+// 系绳初始相位故意落后 20 deg（整条系绳绕质心转 -20 deg，速度和位置一起转，然后重新锚定
+// 浮动原点），小脑层「相位模式」必须在 t_c 之前用绞盘把相位拉回来（收绳提速追上相位），
+// 否则末端会停在交会点外 ~28 km。同一场景跑两遍：相位控制 OFF / ON，打印对比。
+// ============================================================================================
+
+/// 主仿真步长（与短程/长程模式一致；载荷的倒推/正推必须用同一 dt 和整数步数）
+const RDV_DT: f64 = 0.01;
+/// 交会时刻的搜索中心：tip-down 穿越里离 8000 s 最近的那一次（实测 7949.8 s）
+const RDV_TARGET_T: f64 = 8000.0;
+/// 初始相位误差（deg）：负数 = 系绳落后于计划相位
+const RDV_PHASE_ERR_DEG: f64 = -20.0;
+/// 载荷弹道起点高度（m）：从交会态沿二体轨道倒推到这个高度作为起跳点
+const RDV_CATCH_ALT: f64 = 100_000.0;
+/// 载荷质量（t）
+const RDV_PAYLOAD_MASS: f64 = 2_000.0;
+/// 前馈三角形计划的收绳幅度 A (m)。
+/// 初始按 250 m 起步，实测这个幅度是所需相位追赶量的 2.5 倍（±1 m 的 A 对应 ~80 m 的
+/// 末端 miss），最终定标到 60.5 m：纯前馈给出 ~5 deg、相位比例项再补 ~8 deg，
+/// 合计约 20 deg 中另外 ~7 deg 是系绳自身相对计划相位的自然漂移。
+const RDV_PLAN_A: f64 = 60.5;
+/// 收绳段占交会窗口 [0, t_c] 的比例
+const RDV_PLAN_SHORT_FRAC: f64 = 0.55;
+/// 相位误差比例增益 (m/s per rad)。0.15 的起步值单独就会追过头（A=0 时末端反而跑到
+/// 计划相位前方 ~2.5 deg），降到 0.08 后比例项承担约 1/3 的追赶量。
+const RDV_KP: f64 = 0.08;
+/// 绞盘速率限幅 (m/s)：沿用现有绞盘能力
+const RDV_MAX_RATE: f64 = 0.12;
+/// 相对 l0_ref 的行程限幅 (m)
+const RDV_TRIM_LIMIT: f64 = 400.0;
+/// 归位在 t_c 前多少秒完成 (s)：最后这段绞盘只留相位反馈，捕获前给系统一个平静段
+const RDV_RESTORE_MARGIN: f64 = 300.0;
+/// 接受判据
+const RDV_TOL_MISS: f64 = 200.0;
+const RDV_TOL_DV: f64 = 5.0;
+
+/// 自由飞行载荷：纯二体场下的 kick-drift-kick（与 physics.rs 同一种辛格式）。
+///
+/// 速度 Verlet 对 ±dt 严格时间可逆：用**整数步数**倒推到起跳点、再整数步数正推回交会点，
+/// 可以逐位复现交会状态；只要步数差一步，末端位置就差 omega*80km*0.01 = 12 m 量级，
+/// 实测踩过一次 64 m 的坑。
+struct Payload {
+    pos: Vec2,
+    vel: Vec2,
+}
+
+impl Payload {
+    fn kdk(pos: &mut Vec2, vel: &mut Vec2, dt: f64) {
+        let accel = |p: Vec2| p.scale(-MU / (p.norm() * p.norm() * p.norm()));
+        let a0 = accel(*pos);
+        *vel = vel.add(a0.scale(0.5 * dt));
+        *pos = pos.add(vel.scale(dt));
+        let a1 = accel(*pos);
+        *vel = vel.add(a1.scale(0.5 * dt));
+    }
+    fn advance(&mut self, dt: f64) {
+        Self::kdk(&mut self.pos, &mut self.vel, dt);
+    }
+}
+
+/// 一次预扫描得到的交会方案（OFF / ON 两遍共用，保证两遍用同一个交会点）
+struct RendezvousPlan {
+    step_c: usize,      // 交会所在的整数步
+    t_c: f64,           // 交会时刻
+    theta_c: f64,       // 交会时刻末端方向（惯性系，去卷绕后的连续角）
+    omega: f64,         // 标称旋转角速度 (rad/s)，由预扫描平均得到
+    tip_pos: Vec2,      // 交会点位置
+    tip_vel: Vec2,      // 交会点速度（= 末端速度）
+    launch: Payload,    // 起跳状态（倒推来的）
+    launch_steps: usize,// 起跳到交会的整数步数
+}
+
+/// 归一到 (-pi, pi]
+fn wrap_pi(mut a: f64) -> f64 {
+    while a <= -PI {
+        a += 2.0 * PI;
+    }
+    while a > PI {
+        a -= 2.0 * PI;
+    }
+    a
+}
+
+/// 末端方向角：主站 -> 末端的单位向量（惯性系），是锯齿波，用前一步做去卷绕
+fn tether_angle(sim: &Skyhook) -> f64 {
+    let tip = sim.rel_pos.len() - 1;
+    let d = sim.rel_pos[tip].sub(sim.rel_pos[0]);
+    d.y.atan2(d.x)
+}
+
+/// 把整条系绳绕质心刚性旋转 angle（位置和速度都转），然后按浮动原点的约定重新锚定到节点 0。
+///
+/// 坑：`rel_pos` 是相对节点 0 的坐标，直接就地旋转会把主站也转走；必须先把所有节点转回
+/// 绝对坐标、绕质心转、再减新的 origin（= 旋转后的节点 0），最后重算一次加速度。
+fn rotate_about_cm(sim: &mut Skyhook, angle: f64) {
+    let n = sim.rel_pos.len();
+    let (cm_pos, cm_vel, _, _) = sim.diagnostics();
+    let (c, s) = (angle.cos(), angle.sin());
+    let rot = |v: Vec2| Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y);
+
+    let mut abs_pos = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = sim.origin.add(sim.rel_pos[i]);
+        abs_pos.push(cm_pos.add(rot(p.sub(cm_pos))));
+        sim.vel[i] = cm_vel.add(rot(sim.vel[i].sub(cm_vel)));
+    }
+    let origin = abs_pos[0];
+    sim.origin = origin;
+    for i in 0..n {
+        sim.rel_pos[i] = abs_pos[i].sub(origin);
+    }
+    sim.compute_accelerations();
+}
+
+/// 预扫描（标称地球-系绳系统，无初始旋转、无控制、无载荷）：
+/// 找 8000 s 附近的 tip-down 采样步、末端方向角与平均角速度，并沿二体轨道倒推载荷起点。
+///
+/// 交会点直接取**整数采样步**上的末端状态（而不是插值），于是 OFF 模式下 miss 的定义是
+/// 「偏离标称末端状态多少」，不再有插值分辨率误差。
+fn rendezvous_plan() -> RendezvousPlan {
+    let cfg = SkyhookConfig::default();
+    let dt = RDV_DT;
+    let mut sim = Skyhook::new(&cfg);
+    let tip = sim.rel_pos.len() - 1;
+
+    // 搜索窗口 ±200 s：tip-down 每 2*pi/(omega-omega_orb) ~ 453 s 复现一次，窗口内只有一个
+    let lo = ((RDV_TARGET_T - 200.0) / dt) as usize;
+    let hi = ((RDV_TARGET_T + 200.0) / dt) as usize;
+
+    let mut prev = tether_angle(&sim);
+    let mut theta = prev; // 去卷绕后的连续角度
+    let mut best_align = f64::INFINITY;
+    let mut step_c = lo;
+    let mut theta_c = 0.0;
+    let (mut tip_pos, mut tip_vel) = (Vec2::default(), Vec2::default());
+
+    let mut step = 0usize;
+    loop {
+        if step >= lo {
+            // 采样即"该步开始时刻的状态"（与主循环同一约定）
+            let align = sim.tip_radial_alignment();
+            if align < best_align {
+                best_align = align;
+                step_c = step;
+                theta_c = theta;
+                tip_pos = sim.origin.add(sim.rel_pos[tip]);
+                tip_vel = sim.vel[tip];
+            }
+        }
+        if step == hi {
+            break;
+        }
+        sim.step(dt);
+        step += 1;
+        let a = tether_angle(&sim);
+        theta += wrap_pi(a - prev);
+        prev = a;
+    }
+
+    let t_c = step_c as f64 * dt;
+    // 平均角速度：预扫描里末端方向角扫过的总角度 / 时间。用它当 theta_target 的斜率，
+    // 标称轨迹在窗口两端与计划相位精确重合（t=0 和 t=t_c 都是 0 误差）。
+    let omega = theta_c / t_c;
+
+    // 倒推载荷起点：从交会态沿二体轨道回到 100 km 高度，整数步
+    let (mut p, mut v) = (tip_pos, tip_vel);
+    let mut n_back = 0usize;
+    while (p.norm() - R_EARTH) > RDV_CATCH_ALT {
+        Payload::kdk(&mut p, &mut v, -dt);
+        n_back += 1;
+        assert!(n_back < 200_000, "倒推超过 2000 s 仍未降到 100 km");
+    }
+
+    assert!(step_c > n_back, "载荷起跳时刻早于 t=0");
+    RendezvousPlan {
+        step_c,
+        t_c,
+        theta_c,
+        omega,
+        tip_pos,
+        tip_vel,
+        launch: Payload { pos: p, vel: v },
+        launch_steps: n_back,
+    }
+}
+
+/// 一遍交会仿真的结果
+struct RendezvousOutcome {
+    miss: f64,
+    dv: f64,
+    captured: bool,
+    l0_end: f64,
+    l0_min: f64,
+    l0_max: f64,
+    max_winch_rate: f64,
+    phase_err_end_deg: f64,
+}
+
+/// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 20 deg 落后）。
+fn run_rendezvous(
+    plan: &RendezvousPlan,
+    phase_control: bool,
+    csv_path: &str,
+) -> RendezvousOutcome {
+    let cfg = SkyhookConfig::default();
+    let dt = RDV_DT;
+
+    let mut sim = Skyhook::new(&cfg);
+    let tip = sim.rel_pos.len() - 1;
+    let l0_ref = sim.rest_len[0];
+    // 层次控制器在本模式里全部不接入：
+    // - 脊髓层会自己改写 rest_len[0]，和相位控制器抢同一个执行器；
+    // - 小脑层 re-trim 同样改写 rest_len[0]，且与相位目标无关；
+    // - 大脑层的电推会把质心轨道推离预扫描冻结的交会点。
+    // 也就是说交会模式让小脑层的「相位模式」独占绞盘。
+    let mut phase_ctrl = PhaseController::new(
+        l0_ref,
+        RDV_PLAN_A,
+        RDV_PLAN_SHORT_FRAC,
+        RDV_KP,
+        RDV_MAX_RATE,
+        RDV_TRIM_LIMIT,
+        RDV_RESTORE_MARGIN,
+    );
+
+    // 初始相位误差：整条系绳绕质心刚性转 -20 deg
+    rotate_about_cm(&mut sim, RDV_PHASE_ERR_DEG * PI / 180.0);
+
+    let mut prev = tether_angle(&sim);
+    let mut theta = prev;
+    let mut payload: Option<Payload> = None;
+
+    let mut l0_min = l0_ref;
+    let mut l0_max = l0_ref;
+    let mut max_winch_rate = 0.0f64;
+    let mut last_l0 = sim.rest_len[0];
+    let mut phase_err = wrap_pi(-theta + (plan.theta_c - plan.omega * plan.t_c));
+    let mut final_phase_err = phase_err;
+
+    let file = File::create(csv_path).expect("无法创建 CSV 文件");
+    let mut writer = BufWriter::new(file);
+    writeln!(
+        writer,
+        "t,hub_tension_kn,tip_tension_kn,l0_m,phase_err_deg,miss_m,dv_ms"
+    )
+    .unwrap();
+
+    println!(
+        "\n=== 交会实验: 相位控制 {} (初始相位误差 e = {:+.2} deg，系绳初始转 {:+.0} deg) ===",
+        if phase_control { "ON" } else { "OFF" },
+        phase_err.to_degrees(),
+        RDV_PHASE_ERR_DEG
+    );
+    println!(
+        "{:>7} | {:>10} | {:>9} | {:>10} | {:>10}",
+        "t(s)", "L0(m)", "dL0(m)", "phase(deg)", "winch(m/s)"
+    );
+
+    let mut outcome = RendezvousOutcome {
+        miss: f64::NAN,
+        dv: f64::NAN,
+        captured: false,
+        l0_end: l0_ref,
+        l0_min: l0_ref,
+        l0_max: l0_ref,
+        max_winch_rate: 0.0,
+        phase_err_end_deg: 0.0,
+    };
+
+    for step in 0..=plan.step_c {
+        let t = step as f64 * dt;
+
+        // 载荷在起跳时刻出现，之后每步推进一步（与预扫描同样的整数步数）
+        if step == plan.step_c - plan.launch_steps {
+            payload = Some(Payload {
+                pos: plan.launch.pos,
+                vel: plan.launch.vel,
+            });
+        }
+
+        // 相位误差：计划相位 theta_target(t) = theta_c - omega*(t_c - t)
+        let theta_target = plan.theta_c - plan.omega * (plan.t_c - t);
+        phase_err = wrap_pi(theta_target - theta);
+        final_phase_err = phase_err;
+
+        // 交会时刻：算 miss / dv，够近就捕获
+        if step == plan.step_c {
+            if let Some(p) = payload.as_ref() {
+                let r_tip = sim.origin.add(sim.rel_pos[tip]);
+                let v_tip = sim.vel[tip];
+                let miss = r_tip.sub(p.pos).norm();
+                let dv = v_tip.sub(p.vel).norm();
+                outcome.miss = miss;
+                outcome.dv = dv;
+                println!(
+                    ">>> t_c = {:.2}s: miss = {:.1} m, dv = {:.2} m/s <<<",
+                    t, miss, dv
+                );
+                if miss < RDV_TOL_MISS && dv < RDV_TOL_DV {
+                    outcome.captured = true;
+                    sim.capture_payload(RDV_PAYLOAD_MASS, p.vel.sub(v_tip));
+                    println!(
+                        ">>> 捕获成功：t = {:.2}s 末端钩住 {:.1} t 载荷（miss = {:.1} m, dv = {:.2} m/s）<<<",
+                        t, RDV_PAYLOAD_MASS / 1000.0, miss, dv
+                    );
+                } else {
+                    println!(
+                        ">>> 捕获失败：miss / dv 超出容差 ({:.0} m / {:.0} m/s) <<<",
+                        RDV_TOL_MISS, RDV_TOL_DV
+                    );
+                }
+            }
+        }
+
+        // 遥测（每 50 步 = 0.5 s），miss/dv 只在 t_c 那一行之后有值
+        if step % 50 == 0 || step == plan.step_c {
+            let miss = if step == plan.step_c { outcome.miss } else { 0.0 };
+            let dv = if step == plan.step_c { outcome.dv } else { 0.0 };
+            writeln!(
+                writer,
+                "{:.2},{:.3},{:.3},{:.3},{:.4},{:.2},{:.4}",
+                t,
+                sim.tensions[0] / 1000.0,
+                sim.tensions[sim.tensions.len() - 1] / 1000.0,
+                sim.rest_len[0],
+                phase_err.to_degrees(),
+                miss,
+                dv
+            )
+            .unwrap();
+            if step % 5_000 == 0 {
+                println!(
+                    "{:7.1} | {:10.2} | {:+9.2} | {:10.4} | {:10.6}",
+                    t,
+                    sim.rest_len[0],
+                    sim.rest_len[0] - l0_ref,
+                    phase_err.to_degrees(),
+                    phase_ctrl.rate
+                );
+            }
+        }
+
+        // 绞盘：相位控制器独占 rest_len[0]（t_c 之后不再动绞盘）
+        if phase_control && step < plan.step_c {
+            phase_ctrl.update(&mut sim, dt, t, plan.t_c, phase_err);
+        }
+
+        // 限速 / 行程统计：用实际生效的 rest_len[0] 变化率，包含限幅后的真实值
+        let applied_rate = (sim.rest_len[0] - last_l0) / dt;
+        last_l0 = sim.rest_len[0];
+        max_winch_rate = max_winch_rate.max(applied_rate.abs());
+        l0_min = l0_min.min(sim.rest_len[0]);
+        l0_max = l0_max.max(sim.rest_len[0]);
+
+        if let Some(p) = payload.as_mut() {
+            p.advance(dt);
+        }
+
+        sim.step(dt);
+        let a = tether_angle(&sim);
+        theta += wrap_pi(a - prev);
+        prev = a;
+    }
+
+    outcome.l0_end = sim.rest_len[0];
+    outcome.l0_min = l0_min;
+    outcome.l0_max = l0_max;
+    outcome.max_winch_rate = max_winch_rate;
+    outcome.phase_err_end_deg = final_phase_err.to_degrees();
+    println!(
+        "  汇总[相位控制 {}]: L0 末值 {:.2} m (行程 {:+.2} m, 区间 {:.2}~{:.2} m), 绞盘峰值速率 {:.4} m/s, 相位误差末值 {:+.4} deg, 遥测: {}",
+        if phase_control { "ON" } else { "OFF" },
+        outcome.l0_end,
+        outcome.l0_end - l0_ref,
+        outcome.l0_min,
+        outcome.l0_max,
+        outcome.max_winch_rate,
+        outcome.phase_err_end_deg,
+        csv_path
+    );
+    outcome
+}
+
+/// `--rendezvous` 入口：预扫描一次，然后 OFF / ON 各跑一遍并打印对比
+fn run_rendezvous_mode() {
+    let t_start = std::time::Instant::now();
+    let plan = rendezvous_plan();
+    println!(
+        "交会预扫描: t_c = {:.2}s (step {}), 交会点高度 {:.2} km, 速度 {:.1} m/s, 末端方向 {:.4} rad, 标称角速度 {:.6} rad/s",
+        plan.t_c,
+        plan.step_c,
+        (plan.tip_pos.norm() - R_EARTH) / 1000.0,
+        plan.tip_vel.norm(),
+        plan.theta_c,
+        plan.omega
+    );
+    println!(
+        "  载荷: 起跳 t = {:.2}s (交会前 {:.0}s / {} 步), 起点高度 {:.2} km, 速度 {:.1} m/s",
+        plan.t_c - plan.launch_steps as f64 * RDV_DT,
+        plan.launch_steps as f64 * RDV_DT,
+        plan.launch_steps,
+        (plan.launch.pos.norm() - R_EARTH) / 1000.0,
+        plan.launch.vel.norm()
+    );
+    println!("  层次控制器在本模式下不接入（相位模式独占 rest_len[0]，大脑推力会推走交会点）");
+    println!(
+        "  20 deg 相位误差对应的末端偏离: {:.1} km；控制器 A = {:.1} m, k_p = {:.2} m/s/rad, 限速 {:.2} m/s",
+        2.0 * 80_000.0 * (0.5 * RDV_PHASE_ERR_DEG.to_radians()).sin().abs() / 1000.0,
+        RDV_PLAN_A,
+        RDV_KP,
+        RDV_MAX_RATE
+    );
+
+    let off = run_rendezvous(&plan, false, "telemetry_rdv_off.csv");
+    let on = run_rendezvous(&plan, true, "telemetry_rdv_on.csv");
+
+    println!("\n=== 交会模式对比 (t_c = {:.2}s) ===", plan.t_c);
+    println!(
+        "{:>10} | {:>12} | {:>10} | {:>11} | {:>9} | {:>10}",
+        "相位控制", "miss(m)", "dv(m/s)", "L0末值(m)", "捕获", "判定"
+    );
+    let row = |tag: &str, o: &RendezvousOutcome| {
+        println!(
+            "{:>10} | {:12.1} | {:10.2} | {:11.2} | {:>9} | {:>10}",
+            tag,
+            o.miss,
+            o.dv,
+            o.l0_end,
+            if o.captured { "是" } else { "否" },
+            if o.captured { "捕获" } else { "脱靶" }
+        );
+    };
+    row("OFF", &off);
+    row("ON", &on);
+    println!(
+        "  OFF: miss > 10 km? {} ({:.1} m)",
+        if off.miss > 10_000.0 { "是" } else { "否" },
+        off.miss
+    );
+    println!(
+        "  ON : miss < {:.0} m? {} ({:.1} m)   dv < {:.0} m/s? {} ({:.2} m/s)",
+        RDV_TOL_MISS,
+        if on.miss < RDV_TOL_MISS { "是" } else { "否" },
+        on.miss,
+        RDV_TOL_DV,
+        if on.dv < RDV_TOL_DV { "是" } else { "否" },
+        on.dv
+    );
+    let l0_ref = off.l0_end; // OFF 模式下绞盘不动，末值就是标称值
+    let trim_ok = |o: &RendezvousOutcome| {
+        (o.l0_min - l0_ref).abs() <= RDV_TRIM_LIMIT && (o.l0_max - l0_ref).abs() <= RDV_TRIM_LIMIT
+    };
+    println!(
+        "  行程: OFF {:+.1}~{:+.1} m / ON {:+.1}~{:+.1} m (相对 l0_ref), ±{:.0} m 内? OFF {} / ON {}",
+        off.l0_min - l0_ref,
+        off.l0_max - l0_ref,
+        on.l0_min - l0_ref,
+        on.l0_max - l0_ref,
+        RDV_TRIM_LIMIT,
+        if trim_ok(&off) { "是" } else { "否" },
+        if trim_ok(&on) { "是" } else { "否" }
+    );
+    println!(
+        "  绞盘峰值速率: OFF {:.4} / ON {:.4} m/s (<= {:.2} m/s? {})",
+        off.max_winch_rate,
+        on.max_winch_rate,
+        RDV_MAX_RATE,
+        if off.max_winch_rate <= RDV_MAX_RATE + 1e-9
+            && on.max_winch_rate <= RDV_MAX_RATE + 1e-9
+        {
+            "是"
+        } else {
+            "否"
+        }
+    );
+    println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
+}
+
 fn main() {
+    // 第三个实验模式：交会（与短程/长程模式的输出完全独立）
+    if std::env::args().any(|a| a == "--rendezvous") {
+        run_rendezvous_mode();
+        return;
+    }
     let long_mode = std::env::args().any(|a| a == "--long");
     let suffix = if long_mode { "_long" } else { "" };
     let (steps, secs) = if long_mode { (2_500_000, 25_000) } else { (30_000, 300) };
