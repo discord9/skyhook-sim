@@ -35,11 +35,15 @@ skyhook_sim_handover/
 4. **辛积分 (Velocity Verlet)**：相比显式欧拉，长期轨道能量和角动量守恒性极佳。当前实现 300 s 内角动量恒定到 12 位有效数字，能量相对漂移 < $10^{-6}$。
 
 ### 2.3 分层控制架构
-* **脊髓层 (`update_spinal`, 100 Hz)**：**只放不收**的无源绞盘阻尼
-  $$\dot{l}_0 = \mathrm{clamp}\big(\alpha \max(T_0 - T_{\text{nom}}, 0),\; 0,\; \dot{l}_{0,\max}\big)$$
-  只在主站张力超过标称值时放线，注入系绳的机械功率 $P = -T_0\dot{l}_0 \le 0$，**严格耗散**，不会像双向律那样在“收绳”半周把能量泵回系统。`t_nom` 取平衡态标称张力（默认 227.4 kN），不要用捕获瞬间的瞬时值。代价：$L_0$ 只能在过张力事件后单向增长（默认一次捕获约 +39 m），由 `l0_max` 兜底，真实飞行器需要一条独立的慢速 re-trim 回路。
-* **小脑层 (待扩展, 1 Hz)**：用于捕获窗口前几十分钟的滚动 MPC，微调目标绳长实现相位对齐。
-* **大脑层 (`update_brain`, 0.01~1 Hz)**：基于活力公式计算质心轨道半长轴误差，施加切向推力恢复轨道高度。注意推力预算：捕获 2 t 载荷一次约损失 $31\ \text{m/s}$（半长轴约 −56 km），500 N 上限在 77 t 系统上只有 $6.5\times10^{-3}\ \text{m/s}^2$，补回来要 **约 80 分钟**；因此 300 s 的演示里它与脊髓层曲线几乎重合，这不是 bug，是推力/时间尺度问题。
+* **脊髓层 (`update_spinal`, 100 Hz)**：**只放不收**的无源泄压阀
+  $$\dot{l}_0 = \mathrm{clamp}\big(\alpha \max(T_0 - 1.08\,T_{\text{nom}}, 0),\; 0,\; \dot{l}_{0,\max}\big)$$
+  只在主站张力超过 **1.08 倍标称值**时放线，注入系绳的机械功率 $P = -T_0\dot{l}_0 \le 0$，**严格耗散**，不会像双向律那样在“收绳”半周把能量泵回系统。`t_nom` 取平衡态标称张力（默认 227.4 kN），不要用捕获瞬间的瞬时值。
+  8% 预载门槛不是装饰：捕获 2 t 载荷后，平衡态张力永久抬高约 14 kN，没有门槛时泄压阀会以约 0.22 m/s 一路放绳（7200 s 放掉 1568 m），把中环彻底压死；有了门槛，整个长程只放 12 m。
+* **小脑层 (`update_cerebellum`, ~1 Hz)**：静默门控 + 极低限速的慢速 re-trim
+  $$\dot{l}_0 = -\min\big(\dot{l}_{\text{trim}},\; \max(l_0 - l_{0,\text{ref}}, 0)/\Delta t\big),\quad \text{仅当 } \mathrm{LP}_{10\mathrm{s}}\big(|T_0 - T_{\text{nom}}|\big) < 0.10\,T_{\text{nom}}$$
+  即只有冲击波已经衰减、绞盘不再来回抽动时才允许收绳，收绳速率限死 0.08 m/s。一次捕获放出的十几米约 3 分钟收回，注入功率落在材料内阻尼的吸收范围内，不会重新激起纵向弹性波。
+* **大脑层 (`update_brain`, 0.01~1 Hz)**：基于活力公式计算质心轨道半长轴误差，施加切向推力恢复轨道高度。目标高度取**质心**初始半径（520 km），不是主站高度（500 km）——质心在主站上方 20 km，用主站高度当目标会把整条系绳拉到设计点以下。
+  推力预算：捕获 2 t 载荷一次约损失 $31\ \text{m/s}$（半长轴约 −56 km），500 N 上限在 77 t 系统上只有 $6.5\times10^{-3}\ \text{m/s}^2$，补回来要 **约 80 分钟**，所以必须用 `--long` 才看得见；300 s 短跑里它与脊髓层曲线几乎重合，这不是 bug，是时间尺度解耦本身。
 
 ---
 
@@ -48,9 +52,10 @@ skyhook_sim_handover/
 ### 运行仿真
 ```bash
 cd skyhook_sim_handover
-cargo run --release          # 约 1 s
+cargo run --release            # 短跑 300 s，约 1 s
+cargo run --release -- --long  # 长跑 7200 s（约 1.26 圈），约 0.2 s，遥测每 10 s 一行
 ```
-运行完成后，当前目录会生成三个遥测文件（列：`t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n`）：
+运行完成后，当前目录会生成三个遥测文件（列：`t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n,a_alt_km`，长跑文件名带 `_long` 后缀）：
 * `telemetry_baseline.csv`（无控制基线）
 * `telemetry_spinal.csv`（开启脊髓层绞盘无源阻尼）
 * `telemetry_full.csv`（开启脊髓层 + 大脑层轨道维持）
@@ -69,9 +74,18 @@ cargo run --release          # 约 1 s
 | 顶段原长 $L_0$ | 9988.6 m | 9988.6 → 10027.3 m | 只放不收 |
 | 松弛 | 0 s | 0 s | 任何一段低于 1% 标称即计入 |
 
+长跑（`--long`，7200 s）验收：
+| 量 | 基线 | 只开脊髓 | 全分层 |
+|---|---|---|---|
+| 半长轴 7200 s | 464.7 km（一路衰减） | 464.7 km | **519.7 km**（从 464.7 拉回设计值） |
+| 主站推力 | 0 | 0 | 前 2470 s 饱和 500 N，末态 13 N |
+| 顶段原长 $L_0$ | 9988.63 m | 10129.7 m（单向棘轮 +141 m） | **9988.63 m**（小脑收回，净额 0.00 m） |
+| 松弛 | 0 s | 0 s | 0 s |
+
 ### 绘制对比图
 ```bash
-python3 scripts/plot_png.py       # 仅需 Pillow，输出 skyhook_comparison.png
+python3 scripts/plot_png.py            # 仅需 Pillow，输出 skyhook_comparison.png
+python3 scripts/plot_png.py long       # 长跑对比图 skyhook_comparison_long.png
 # 或者，如果环境里有 pandas + matplotlib：
 python3 scripts/plot_telemetry.py
 ```
@@ -79,7 +93,7 @@ python3 scripts/plot_telemetry.py
 ---
 
 ## 4. 下一步演进路线图 (Roadmap)
-1. **大脑层推力预算**：若要在 300 s 内看到轨道维持效果，需要 ~3 kN 级推力（或允许仿真跑 80 分钟以上）；也可以把小脑层做成前瞻 MPC，在捕获前预先抬高轨道。
+1. **前瞻抬轨 / 小脑 MPC**：在捕获窗口前预先抬高轨道，抵消捕获的 31 m/s，可以让慢环不必事后补救。
 2. **3D 扩展**：将 `Vec2` 升级为 `Vec3`，引入面外摆动与跳绳模态（Skip-rope mode），以及地磁场洛伦兹力 $\mathbf{F} = \int I d\mathbf{l} \times \mathbf{B}$。
 3. **小脑层 MPC**：加入目标载荷轨道生成器，利用角动量守恒实现对接窗口相位闭环。
 4. **可视化接入**：可将 `physics.rs` 直接作为库嵌入 Bevy 或前端 WASM Canvas 进行实时渲染。

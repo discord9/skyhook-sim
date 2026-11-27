@@ -14,10 +14,13 @@ Run from the package root:  python3 scripts/plot_png.py
 import csv
 import math
 import os
+import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-OUT = "skyhook_comparison.png"
+MODE = sys.argv[1] if len(sys.argv) > 1 else "short"
+SUFFIX = "" if MODE == "short" else "_long"
+OUT = "skyhook_comparison.png" if MODE == "short" else "skyhook_comparison_long.png"
 WIDTH, HEIGHT = 1400, 1200
 BACKGROUND, INK, MUTED = (255, 255, 255), (40, 40, 40), (105, 105, 105)
 GRID, FRAME, CAPTURE_COLOR = (228, 228, 228), (140, 140, 140), (200, 40, 40)
@@ -143,7 +146,8 @@ def plot_panel(image, draw, rect, panel, runs, xlim, fonts, bottom_panel):
     sx = lambda t: x0 + (t - xlim[0]) / (xlim[1] - xlim[0]) * (x1 - x0)
     sy = lambda v: y1 - (v - ylo) / (yhi - ylo) * (y1 - y0)
 
-    xticks = list(range(int(xlim[0]), int(xlim[1]) + 1, 50))
+    xstep = 50 if xlim[1] - xlim[0] <= 400 else 600
+    xticks = list(range(int(xlim[0]), int(xlim[1]) + 1, xstep))
     for value in xticks:
         draw.line([(sx(value), y0), (sx(value), y1)], fill=GRID)
         draw.line([(sx(value), y1), (sx(value), y1 + 4)], fill=MUTED)
@@ -174,22 +178,27 @@ def plot_panel(image, draw, rect, panel, runs, xlim, fonts, bottom_panel):
 
 
 def main():
-    runs = {name: read_csv(f"telemetry_{name}.csv") for name in COLORS}
+    runs = {name: read_csv(f"telemetry_{name}{SUFFIX}.csv") for name in COLORS}
+    panels = list(PANELS)
+    if "a_alt_km" in runs["full"]:  # 慢环的观测量：等效半长轴高度，不受残余偏心率干扰
+        panels[3] = ("Orbit Semi-major Axis", "Semi-major axis (km)", "a_alt_km",
+                     ("baseline", "spinal", "full"))
     fonts = make_fonts()
 
     image = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
     draw = ImageDraw.Draw(image)
-    draw_text(draw, WIDTH / 2, 24, "Skyhook Telemetry Comparison", fonts["title"], INK, "center")
+    title = "Skyhook Telemetry Comparison" + (" - long horizon (2 h)" if MODE != "short" else "")
+    draw_text(draw, WIDTH / 2, 24, title, fonts["title"], INK, "center")
 
     left, right, top, bottom, gap = 112, WIDTH - 46, 96, 62, 52
-    panel_height = (HEIGHT - top - bottom - 3 * gap) // len(PANELS)
+    panel_height = (HEIGHT - top - bottom - 3 * gap) // len(panels)
     times = [t for name in COLORS for t in runs[name]["t"]]
     xlim = (min(times), max(times))
 
-    for index, panel in enumerate(PANELS):
+    for index, panel in enumerate(panels):
         y0 = top + index * (panel_height + gap)
         plot_panel(image, draw, (left, y0, right, y0 + panel_height), panel, runs, xlim,
-                   fonts, index == len(PANELS) - 1)
+                   fonts, index == len(panels) - 1)
 
     image.save(OUT)
     print(f"output: {os.path.abspath(OUT)}")
