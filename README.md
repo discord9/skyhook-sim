@@ -29,8 +29,10 @@ python3 scripts/plot_png.py            # skyhook_comparison.png
 python3 scripts/plot_png.py long       # skyhook_comparison_long.png
 python3 scripts/plot_rendezvous.py     # rendezvous.png
 
+# run each mode first, then its checker (checkers read the CSVs from the repo root)
 python3 scripts/check_short.py         # 22 acceptance checks on the short run
 python3 scripts/check_long.py          # 15 acceptance checks on the long run
+python3 scripts/check_rendezvous.py    # RFC-0001 2.3: nine-point sweep + no side effects
 ```
 
 ## What each scenario shows
