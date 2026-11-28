@@ -59,9 +59,17 @@ const FFT_EVERY: usize = 100;
 /// 已知的两个频率（Phase B 实测）：自转 2π/ω 与面外挠曲模态
 const F_ROT_MHZ: f64 = 2.39;
 const F_FLEX_MHZ: f64 = 11.2;
-/// 宏观视口默认视角：yaw 绕 ẑ、pitch 把轨道面倾出屏幕（40° ⇒ 正弦 0.64 的 z 可见度）。
-const YAW_DEFAULT: f64 = 25.0 * std::f64::consts::PI / 180.0;
-const PITCH_DEFAULT: f64 = 40.0 * std::f64::consts::PI / 180.0;
+/// 宏观视口的默认视角（度）。**这两个数不能随手加大**：
+/// 轨道半径/地球半径 = 6891/6371 = 0.9245，正交投影下轨道椭圆的竖直半轴 = R_orbit·scale·cos(pitch)，
+/// 要让它整圈落在球外（不"插进地球"）就必须
+///     cos(pitch) ≥ R_earth/R_orbit = 0.9245  ⇒  pitch ≤ 22.4°
+/// 40° 时竖直半轴只有 149 px、地球 175 px，上下两段弧必然被地球盖住——即使画家顺序是对的，
+/// 看上去也像"轨道在地球里"。所以默认取 15°（cos = 0.966，竖直半轴 ≈ 183 px vs 175 px，约 8 px 余量）；
+/// z 仍然可见（sin 15° = 0.26），想更"3D"请自己拖动——拖过 22.4° 之后遮挡就是真实画面了。
+const MACRO_YAW_DEG: f64 = 25.0;
+const MACRO_PITCH_DEG: f64 = 15.0;
+const YAW_DEFAULT: f64 = MACRO_YAW_DEG * std::f64::consts::PI / 180.0;
+const PITCH_DEFAULT: f64 = MACRO_PITCH_DEG * std::f64::consts::PI / 180.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -1709,6 +1717,15 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    // `--cam YAWxPITCH`（角度）：宏观视口的初始 yaw/pitch，用来复现任意视角的截图
+    let cam_arg = args
+        .iter()
+        .position(|a| a == "--cam")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| {
+            let (y, p) = v.split_once('x')?;
+            Some((y.trim().parse::<f64>().ok()?, p.trim().parse::<f64>().ok()?))
+        });
     // `--size WxH`：固定窗口尺寸（截图可复现；也给持久化尺寸一个干净的覆盖）
     let size_arg = args
         .iter()
@@ -1735,6 +1752,10 @@ fn main() -> eframe::Result<()> {
     }
     eframe::run_native("Skyhook 3D", options, Box::new(move |cc| {
         let mut app = App::new(cc, Mode::Short, oop, bare);
+        if let Some((y, p)) = cam_arg {
+            app.yaw = y.to_radians();
+            app.pitch = p.to_radians();
+        }
         app.shot = shot;
         app.shot_frames = shot_frames;
         Ok(Box::new(app))
