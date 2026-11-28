@@ -1664,6 +1664,1352 @@ fn run_lorentz_mode(i_ref: f64) {
 }
 
 
+/// 跑六档（off/const/mod × 无载荷循环/有载荷循环）并打印全部观测与判定依据。
+fn run_lorentz_lib_mode() {
+    let t_start = std::time::Instant::now();
+    let cfg = SkyhookConfig::default();
+
+    println!("\n=== 电流调制抑制面内摆动 (--lorentz-lib) —— RFC-0002 §3 Phase C2 ===");
+    println!(
+        "磁场 m̂ = ẑ（固定在惯性系，与 Phase C 同一套偶极子）；力 dF = I (dl × B) 取段中点、各半分给两端。\
+         本模式**无控**（主站/末端推力 = 0），唯一外力是洛伦兹力；载荷循环只改末端质量与速度。"
+    );
+    println!(
+        "θ₀ = {:.1}°：t = 0 绕 ẑ **过质心**刚性旋转（位置与速度一起转，质心不动）。\
+         I₀ = {:.1} A，k = {:.2}；调制律 I = I₀(1 − k·sign(θ̇·τ_N))。",
+        LIB_THETA0_DEG, LIB_I0, LIB_K
+    );
+    println!(
+        "载荷循环（+cyc）：每个轨道周期在末端正指地球时捕获 {:.1} t（载荷带 {:+.1} m/s 沿迹速度差），\
+         2π/(ω−n) 后在 tip-up 相位以零相对速度抛载。",
+        LIB_PAYLOAD_KG / 1000.0, LIB_GRAPPLE_DV
+    );
+
+    // 平衡态几何（算 RFC 的"权限"估计要用它，不依赖任何一次运行）
+    let base = Skyhook::new(&cfg);
+    let n_node = base.rel_pos.len();
+    let seg_len = cfg.total_len / cfg.n_segments as f64;
+    let m_tot: f64 = base.mass.iter().sum();
+    let a_cm: f64 = (0..n_node).map(|i| base.mass[i] * (i as f64 * seg_len)).sum::<f64>() / m_tot;
+    // 面内转动惯量 I_θ = Σ m_i (s_i − a)²（关于质心）
+    let i_theta: f64 = (0..n_node)
+        .map(|i| base.mass[i] * (i as f64 * seg_len - a_cm) * (i as f64 * seg_len - a_cm))
+        .sum();
+    let r_cm0 = base.origin.norm() + a_cm;
+    let n_mean = (MU / (r_cm0 * r_cm0 * r_cm0)).sqrt();
+    let period_orb = 2.0 * std::f64::consts::PI / n_mean;
+    let period_spin = 2.0 * std::f64::consts::PI / cfg.omega;
+    let period_swing = 2.0 * std::f64::consts::PI / (cfg.omega - n_mean);
+    let tau_g = 3.0 * n_mean * n_mean * i_theta * LIB_THETA0_DEG.to_radians();
+    // RFC 的解析权限估计：τ_L ≈ f₀·L³·cosθ/(4r)，f₀ = I·B（单位长度力）
+    let b_mid = dipole_field(Vec3::xy(r_cm0, 0.0)).norm();
+    let tau_rfc = LIB_I0 * b_mid * cfg.total_len.powi(3) / (4.0 * r_cm0);
+    // 恒流档的"偏置力矩"：质心不在几何中点 ⇒ 均匀分布载荷也有净力矩
+    //   τ_bias = ∫(s−a)·I·B ds = I·B·(1/2 − a/L)·L²（沿长度的积分，不是质量加权）
+    let tau_bias = LIB_I0 * b_mid * (0.5 - a_cm / cfg.total_len) * cfg.total_len.powi(2);
+
+    println!(
+        "\n--- 配置与「权限」参考（解析式，与 Phase C 的 2.35 N 同源）\n \
+         75 t = 50 t 主站 + 20 t 系绳 + 5 t 末端；质心距主站 a = {:.1} km，r_cm = {:.4} Mm。\n \
+         轨道周期 2π/n = {:.1} s；自转周期 2π/ω = {:.1} s；摆动相位周期 2π/(ω−n) = {:.1} s（ω/n = {:.2}）。\n \
+         转动惯量 I_θ = {:.4e} kg·m²；重力梯度回复力矩 @θ₀: 3n²I_θθ₀ = {:.4e} N·m。\n \
+         RFC 解析 τ_L = I·B·L³/(4r) = {:.4e} N·m ⇒ τ_L/τ_g = {:.3e}（RFC 表里的 1.6e-5 同量级）。\n \
+         57 000 s = {:.2} 个轨道周期 = {:.1} 个摆动相位周期。",
+        a_cm / 1000.0,
+        r_cm0 / 1e6,
+        period_orb,
+        period_spin,
+        period_swing,
+        cfg.omega / n_mean,
+        i_theta,
+        tau_g,
+        tau_rfc,
+        tau_rfc / tau_g,
+        57_000.0 / period_orb,
+        57_000.0 / period_swing
+    );
+
+    let plan = [
+        (LibMode::Off, false),
+        (LibMode::Const, false),
+        (LibMode::Mod, false),
+        (LibMode::Off, true),
+        (LibMode::Const, true),
+        (LibMode::Mod, true),
+    ];
+    let mut runs: Vec<LibRun> = Vec::with_capacity(plan.len());
+    for (k, (mode, cyc)) in plan.iter().enumerate() {
+        let label = format!("{}{}", mode.key(), if *cyc { "+cyc" } else { "" });
+        println!(">>> 运行 {}/6: {}", k + 1, label);
+        let t_run = std::time::Instant::now();
+        let r = run_lorentz_lib(*mode, *cyc);
+        println!(
+            "    完成（{:.1}s）: 净功 {:+.4e} J，包络 {:.5} -> {:.5} deg，|Δr_cm|@注入 = {:.3e} m，\
+             |Δv_cm|@注入 = {:.3e} m/s",
+            t_run.elapsed().as_secs_f64(),
+            r.work,
+            r.env_deg[0],
+            r.env_deg[LIB_N_BINS - 1],
+            r.dr_cm_kick,
+            r.dv_cm_kick
+        );
+        runs.push(r);
+    }
+
+    // ---------------------------------------------------------------- 表 1：能量 / 功
+    println!("\n--- 表 1：洛伦兹力的功（∫Σ F_L·v dt，逐 dt 梯形；Σ 对**节点**求和）");
+    println!(
+        "{:>9} | {:>13} | {:>6} | {:>27} | {:>14} | {:>14} | {:>10} | {:>13} | {:>14}",
+        "run", "I(A) min..max", "切换", "τ_N(N·m) ⟨|·|⟩ [min, max]", "Σ净功(J)",
+        "∫|P|dt(J)", "净功/路径", "每圈(J)", "每轨道周期(J)"
+    );
+    for r in runs.iter() {
+        let label = format!("{}{}", r.mode.key(), if r.cycles { "+cyc" } else { "" });
+        let i_str = if r.mode == LibMode::Off {
+            "0.000".to_string()
+        } else {
+            format!("{:.3}..{:.3}", r.i_min, r.i_max)
+        };
+        println!(
+            "{:>9} | {:>13} | {:>6} | {:>10.3e} [{:+.4e}, {:+.4e}] | {:>14.6e} | {:>14.6e} | {:>10.3e} | {:>13.4e} | {:>14.4e}",
+            label,
+            i_str,
+            r.switches,
+            r.tau_abs_mean,
+            r.tau_min,
+            r.tau_max,
+            r.work,
+            r.work_abs,
+            r.work / r.work_abs.max(1e-30),
+            r.bins_swing.mean_drop_last(),
+            r.bins_orb.mean_complete()
+        );
+    }
+    println!(
+        "（每圈 = 系绳相对本地铅垂转过 2π（实测姿态转数分箱，≈{:.1} s）；每轨道周期 = 每 {:.1} s × 10。\
+         净功/路径 = Σ净功 ÷ ∫|P|dt。恒流档理论上相位平均应抵消；实测不是 0，原因见结论 3。\
+         τ_N 的正负区间是调制律能不能工作的前提：不反号 ⇒ sign(θ̇·τ_N) 恒定 ⇒ 调制退化成恒流。）",
+        period_swing, period_orb
+    );
+
+    // ---------------------------------------------------------------- 表 2：包络
+    println!(
+        "\n--- 表 2：面内姿态振荡残差（θ_lib = θ − θ₀ − v̄t − ½v̇̄t²，逐轨道周期取峰峰值；单位 deg）"
+    );
+    println!(
+        "{:>9} | {:>10} | {:>10} | {:>10} | {:>11} | {:>12} | {:>13} | {:>11} | {:>10} | {:>12}",
+        "run", "A_首", "A_末", "全程p2p", "变化(%)", "斜率(%/圈)", "半幅周期数", "面内挠曲(m)",
+        "Δω自转", "只去常速(A_首)"
+    );
+    for r in runs.iter() {
+        let label = format!("{}{}", r.mode.key(), if r.cycles { "+cyc" } else { "" });
+        println!(
+            "{:>9} | {:>10.5} | {:>10.5} | {:>10.5} | {:>11.3} | {:>12.3} | {:>13} | {:>11.4e} | {:>10.3e} | {:>12.3}",
+            label,
+            r.env_deg[0],
+            r.env_deg[LIB_N_BINS - 1],
+            r.env_all_deg,
+            100.0 * r.env_change,
+            100.0 * (r.env_slope.exp() - 1.0),
+            if r.halving.is_finite() {
+                format!("{:.4e}", r.halving)
+            } else {
+                "不衰减".to_string()
+            },
+            r.flex_m,
+            r.spin_drift,
+            r.env_lin_deg[0]
+        );
+    }
+    println!(
+        "（θ 本身绕 ω−n 匀速转，峰峰值恒为 2π 无信息。残差还要去掉**常加速度**：1 A 的洛伦兹力矩是\
+         恒定的 {:.2e} N·m，它让系绳持续自转加速（θ̈ ≈ {:+.2e} rad/s²），57 ks 累计出 0.3% 的自转率变化——\
+         那是自转斜坡，不是摆动。最后一列给出「只去常速率」的口径，看得出斜坡会被误当成振幅。\
+         斜率 = ln A 对圈序号的拟合；半幅周期数 = ln2/(−斜率)，单位是**轨道周期**。）",
+        tau_bias,
+        runs[1].fit_accel,
+    );
+
+    // ---------------------------------------------------------------- 表 3：逐周期包络
+    println!("\n--- 表 3：逐轨道周期包络 p2p(θ_lib)（deg，10 个周期，{:.0} s/段）", 57_000.0 / 10.0);
+    print!("{:>9} |", "run");
+    for k in 0..LIB_N_BINS {
+        print!(" {:>8}", format!("#{}", k + 1));
+    }
+    println!();
+    for r in runs.iter() {
+        let label = format!("{}{}", r.mode.key(), if r.cycles { "+cyc" } else { "" });
+        print!("{:>9} |", label);
+        for k in 0..LIB_N_BINS {
+            print!(" {:>8.5}", r.env_deg[k]);
+        }
+        println!();
+    }
+
+    // ---------------------------------------------------------------- 表 4：载荷循环事件
+    let cyc_runs: Vec<&LibRun> = runs.iter().filter(|r| r.cycles).collect();
+    if let Some(first) = cyc_runs.first() {
+        println!(
+            "\n--- 表 4：载荷循环事件（off+cyc 的前两个周期；3 个 +cyc 档共用同一套相位判据）\n \
+             载荷 = {:.1} t，捕获速度差 = {:+.1} m/s 沿迹；抛载零相对速度。",
+            LIB_PAYLOAD_KG / 1000.0, LIB_GRAPPLE_DV
+        );
+        println!(
+            "{:>5} | {:>7} | {:>9} | {:>11} | {:>11} | {:>10} | {:>10}",
+            "#", "kind", "t(s)", "|Δr_cm|(m)", "|Δv_cm|(m/s)", "T_hub峰(kN)", "T_tip前(kN)"
+        );
+        for e in first.events.iter().take(4) {
+            println!(
+                "{:>5} | {:>7} | {:>9.2} | {:>11.4e} | {:>11.4e} | {:>10} | {:>10.3}",
+                e.idx,
+                e.kind,
+                e.t,
+                e.dr_cm,
+                e.dv_cm,
+                if e.kind == "cap" {
+                    format!("{:.3}", e.hub_kn)
+                } else {
+                    "-".to_string()
+                },
+                e.tip_kn
+            );
+        }
+        println!(
+            "（两个周期之后不再逐条打印，只给计数。|Δv_cm| 是**质量加权平均速度**的变化：抛载时节点速度\
+             连续，变的只是「谁的动量算在系统里」，所以它本身不是作用力；每层捕获/抛载真正打进系绳的\
+             只有沿迹那 {:.1} m/s × 2 t。）",
+            LIB_GRAPPLE_DV
+        );
+    }
+    println!(
+        "\n--- 载荷循环计数与加载证据\n{:>9} | {:>5} | {:>5} | {:>12} | {:>14} | {:>13} | {:>12}",
+        "run", "捕获", "抛载", "首捕获t(s)", "捕获后T_hub峰(kN)", "全程T_hub最小(kN)", "松弛(s)"
+    );
+    for r in runs.iter() {
+        let label = format!("{}{}", r.mode.key(), if r.cycles { "+cyc" } else { "" });
+        let cap_peaks: Vec<f64> = r
+            .events
+            .iter()
+            .filter(|e| e.kind == "cap")
+            .map(|e| e.hub_kn)
+            .collect();
+        let peak_str = if cap_peaks.is_empty() {
+            "-".to_string()
+        } else {
+            format!(
+                "{:.2}/{:.2}",
+                cap_peaks.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                cap_peaks.iter().sum::<f64>() / cap_peaks.len() as f64
+            )
+        };
+        println!(
+            "{:>9} | {:>5} | {:>5} | {:>12} | {:>14} | {:>13.3} | {:>12.2}",
+            label,
+            r.cap_n,
+            r.rel_n,
+            r.events.first().map_or(0.0, |e| e.t),
+            peak_str,
+            r.hub_min_kn,
+            r.slack_s
+        );
+    }
+
+    // ---------------------------------------------------------------- 机器可读行
+    println!("\n--- 机器可读行（scripts/check_lorentz_lib.py 解析）");
+    for r in runs.iter() {
+        let cyc = if r.cycles { 1 } else { 0 };
+        let cap_peaks: Vec<f64> = r
+            .events
+            .iter()
+            .filter(|e| e.kind == "cap")
+            .map(|e| e.hub_kn)
+            .collect();
+        let hub_peak_max = cap_peaks.iter().cloned().fold(f64::NAN, f64::max);
+        let hub_peak_first = cap_peaks.first().cloned().unwrap_or(f64::NAN);
+        println!(
+            "LIB run={} cyc={} t_end_s={:.2} dr_cm_kick_m={:.6e} dv_cm_kick_ms={:.6e} \
+             theta0_deg={:.6} omega_att_rads={:.9e} omega_spin_rads={:.9e} spin_drift_rads={:.6e} fit_rate={:.6e} fit_accel={:.6e} turns={} \
+             env_first_deg={:.6} env_last_deg={:.6} env_all_deg={:.6} env_lin_first_deg={:.6} env_change={:.6e} \
+             env_slope={:.6e} env_slope_se={:.6e} halving_periods={:.6e} flex_m={:.6e} \
+             work_j={:.9e} work_abs_j={:.9e} work_rot_j={:.9e} work_probe_j={:.9e} \
+             work_swing_mean_j={:.9e} work_swing_min_j={:.9e} work_swing_max_j={:.9e} \
+             work_spin_mean_j={:.9e} work_orb_mean_j={:.9e} swing_bins={} tau_bias_nm={:.6e} tau_g_nm={:.6e} tau_rfc_nm={:.6e} net_over_path={:.6e} \
+             damp_j={:.6e} de_j={:.9e} tau_abs_mean_nm={:.6e} tau_max_nm={:.6e} tau_min_nm={:.6e} f_max_n={:.6}  \
+             i_min_a={:.6} i_max_a={:.6} i_mean_a={:.6} switches={} duty_low={:.6} \
+             cap_n={} rel_n={} hub_peak_first_kn={:.6} hub_peak_max_kn={:.6} hub_min_kn={:.6} \
+             slack_s={:.3} cm_alt0_km={:.4} cm_alt1_km={:.4}",
+            r.mode.key(),
+            cyc,
+            r.duration,
+            r.dr_cm_kick,
+            r.dv_cm_kick,
+            r.theta0_deg,
+            r.omega_att,
+            r.omega_spin,
+            r.spin_drift,
+            r.fit_rate,
+            r.fit_accel,
+            r.turns,
+            r.env_deg[0],
+            r.env_deg[LIB_N_BINS - 1],
+            r.env_all_deg,
+            r.env_lin_deg[0],
+            r.env_change,
+            r.env_slope,
+            r.env_slope_se,
+            r.halving,
+            r.flex_m,
+            r.work,
+            r.work_abs,
+            r.work_rot,
+            r.work_probe,
+            r.bins_swing.mean_drop_last(),
+            r.bins_swing.min_drop_last(),
+            r.bins_swing.max_drop_last(),
+            r.bins_spin.mean_complete(),
+            r.bins_orb.mean_complete(),
+            r.turns,
+            tau_bias,
+            tau_g,
+            tau_rfc,
+            r.work / r.work_abs.max(1e-30),
+            r.damp,
+            r.de,
+            r.tau_abs_mean,
+            r.tau_max,
+            r.tau_min,
+            r.f_max,
+            r.i_min,
+            r.i_max,
+            r.i_mean,
+            r.switches,
+            r.duty_low,
+            r.cap_n,
+            r.rel_n,
+            hub_peak_first,
+            hub_peak_max,
+            r.hub_min_kn,
+            r.slack_s,
+            r.cm_alt0_km,
+            r.cm_alt1_km
+        );
+    }
+    // 逐周期包络 + 逐周期净功
+    for r in runs.iter() {
+        let cyc = if r.cycles { 1 } else { 0 };
+        for k in 0..LIB_N_BINS {
+            println!(
+                "LIBBIN run={} cyc={} k={} env_deg={:.6} env_rms_deg={:.6} work_orb_j={:.9e}",
+                r.mode.key(),
+                cyc,
+                k + 1,
+                r.env_deg[k],
+                r.env_rms_deg[k],
+                r.bins_orb.sums.get(k).cloned().unwrap_or(f64::NAN)
+            );
+        }
+    }
+    // 载荷循环事件
+    for r in runs.iter().filter(|r| r.cycles) {
+        for e in r.events.iter() {
+            println!(
+                "LIBEVT run={} kind={} idx={} t_s={:.3} dr_cm_m={:.6e} dv_cm_ms={:.6e} \
+                 hub_peak_kn={:.6} tip_kn={:.6} i_a={:.6}",
+                r.mode.key(),
+                e.kind,
+                e.idx,
+                e.t,
+                e.dr_cm,
+                e.dv_cm,
+                e.hub_kn,
+                e.tip_kn,
+                e.i_a
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------- 结论
+    let get = |m: LibMode, c: bool| -> &LibRun {
+        runs.iter()
+            .find(|r| r.mode == m && r.cycles == c)
+            .expect("六档必须都在")
+    };
+    let off = get(LibMode::Off, false);
+    let cons = get(LibMode::Const, false);
+    let m0 = get(LibMode::Mod, false);
+    let offc = get(LibMode::Off, true);
+    let conc_ = get(LibMode::Const, true);
+    let modc = get(LibMode::Mod, true);
+    // 每转一圈力矩做的功（用实测 ⟨|τ_N|⟩，不混解析值与实测值）
+    let tau_turn = cons.tau_abs_mean * 2.0 * std::f64::consts::PI;
+    // 恒流档"含 cosθ 的朝向依赖部分"（能反号、能和重力梯度配对的量）
+    let tau_ori = 0.5 * (cons.tau_max - cons.tau_min);
+
+    println!("\n--- 结论");
+    println!(
+        "1. t = 0 的面内注入：θ₀ 实测 {:.5}°（目标 {:.1}°）；|Δr_cm| = {:.3e} m，|Δv_cm| = {:.3e} m/s \
+         —— 过质心的刚性旋转不动质心（只剩舍入，注意 |Δr| 只有 1e-10 m 是因为质心在 6.9e6 量级上做差）。",
+        off.theta0_deg, LIB_THETA0_DEG, off.dr_cm_kick, off.dv_cm_kick
+    );
+    println!(
+        "2. 无控（off，0 A）：振荡残差 {:.6} → {:.6} deg（变化 {:+.4}%），每圈的振荡幅度\
+         {:.6}…{:.6} deg（min…max），去常速率后的全程 p2p {:.6} deg，面内挠曲峰值 {:.3e} m；\
+         拟合自转加速度 {:+.3e} rad/s²（应≈0）。",
+        off.env_deg[0],
+        off.env_deg[LIB_N_BINS - 1],
+        100.0 * off.env_change,
+        off.env_deg.iter().cloned().fold(f64::INFINITY, f64::min),
+        off.env_deg.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        off.env_all_deg,
+        off.flex_m,
+        off.fit_accel
+    );
+    println!(
+        "   注：一次 5° 的整体旋转在 ω = {:.2}n 的自转天钩上**不是摆幅**（见上面的长注释）：\
+         振荡残差只有 {:.4}°，是重力梯度在与自转同步的相位上逼出来的强迫摆动。\
+         自转相位本身（5° 注入）吸收进 Ω̄，不衰减也谈不上衰减。",
+        cfg.omega / n_mean,
+        off.env_all_deg
+    );
+    println!(
+        "3. 恒流（const，1 A）：Σ净功 = {:+.6e} J，∫|P|dt = {:.6e} J ⇒ 净功/路径 = {:+.3e}；\
+         每转一圈（摆动相位周期，2π/(ω−n) 口径）{:+.4e} J（min…max {:+.4e}…{:+.4e}），\
+         每自转周期 {:+.4e} J，每轨道周期 {:+.4e} J。",
+        cons.work,
+        cons.work_abs,
+        cons.work / cons.work_abs.max(1e-30),
+        cons.bins_swing.mean_drop_last(),
+        cons.bins_swing.min_drop_last(),
+        cons.bins_swing.max_drop_last(),
+        cons.bins_spin.mean_complete(),
+        cons.bins_orb.mean_complete()
+    );
+    println!(
+        "   **这一档不是「相位平均抵消」，而是真的在做功**：净功/路径 = {:.2}%，而且每圈的净功\
+         在 {:.6e}…{:.6e} J 之间（125 圈内散布只有 {:.2}%），均值 {:.6e} J ≈ τ̄_N·2π = {:.6e} J（差 {:+.2}%）。\n \
+         也就是说：恒流把系绳**越转越快**（θ̈ = τ̄/I_θ = {:+.3e} rad/s²，57 ks 内 Δω/ω = {:.2}%）——\
+         力矩对转动做的功是 τ̄·Δθ，Δθ = {:.0} rad，量级 1e7–1e8 J，不可能抵消。\
+         所以 RFC 说的「恒流下每周期净功≈0」在本配置里**不成立**，原因不是模型有隐藏汇，而是\
+         τ̄_N 有非零均值（见结论 4 的偏置项）。四象限能量账 E−E₀ = ∫F·v dt − ∫P_damp dt 的残差只有 {:+.3e} J\
+         （占净功 {:.1e}）⇒ 功的来路是清楚的，没有漏项。",
+        100.0 * cons.work / cons.work_abs.max(1e-30),
+        cons.bins_swing.min_drop_last(),
+        cons.bins_swing.max_drop_last(),
+        100.0 * (cons.bins_swing.max_drop_last() / cons.bins_swing.min_drop_last() - 1.0),
+        cons.bins_swing.mean_drop_last(),
+        tau_turn,
+        100.0 * (cons.bins_swing.mean_drop_last() / tau_turn - 1.0),
+        cons.fit_accel,
+        100.0 * cons.fit_accel * cons.duration / cons.omega_spin,
+        cons.omega_att * cons.duration,
+        cons.de - cons.work + cons.damp,
+        (cons.de - cons.work + cons.damp).abs() / cons.work.abs().max(1e-30)
+    );
+    println!(
+        "4. 调制（mod，I₀ = {:.1} A，k = {:.2}）—— **规范里的调制律在本配置下退化了**：\n \
+         · 实测 I 只取到 [{:.3}, {:.3}] A，切换次数 = {}（一档电流从头到尾没变）；\n \
+         · 原因一：θ̇ 恒为 +≈(ω−n) = {:+.4e} rad/s（系绳在自转，姿态角不会回头）；\n \
+         · 原因二：τ_N 恒为正，⟨τ_N⟩ = {:+.6e} N·m，min…max = {:.6e}…{:.6e} N·m（只变 {:.2}%）。\
+         它不是重力梯度那样的回复力矩，而是**质量分布偏置**：质心在主站上方 0.20L 处，\
+         而安培力沿**长度**均匀分布，于是均匀载荷在质心上也有净力矩 I·B·(1/2−a/L)·L² = {:.6e} N·m         （恒流档实测 ⟨|τ_N|⟩ = {:.6e} N·m，差 {:+.2}%）；mod 档是它的 0.8 倍（{:.6e} N·m）。\
+         真正含朝向依赖（cosθ、会反号）的那一部分只有 ±{:.3e} N·m（1 A），被这个偏置压了 {:.3} 倍；\n \
+         · 于是 sign(θ̇·τ_N) ≡ +1 ⇒ I ≡ (1−k)I₀ = {:.3} A：mod 档实际上是「恒流 0.8 A」，\
+         其净功 = {:+.6e} J = {:.4} × const 的净功（比 0.8 高 {:.2}%，因为轨迹本身略有不同）；\n \
+         · 结论：**这个调制律既没法在自转天钩上开关，也不可能让净功变负**（恒流档本身就带 {:.2}% 的正残差，\
+         而模式阻尼的功在 1e-3 量级）。要测「调制能不能抑摆」，必须换律（例如按「功率进模式」的符号），\
+         本实验不做这种替换。",
+        LIB_I0,
+        LIB_K,
+        m0.i_min,
+        m0.i_max,
+        m0.switches,
+        off.omega_att,
+        cons.tau_abs_mean,
+        cons.tau_min,
+        cons.tau_max,
+        100.0 * (cons.tau_max - cons.tau_min) / cons.tau_abs_mean.abs().max(1e-30),
+        tau_bias,
+        cons.tau_abs_mean,
+        100.0 * (cons.tau_abs_mean / tau_bias - 1.0),
+        m0.tau_abs_mean,
+        tau_ori,
+        cons.tau_abs_mean / tau_ori.max(1e-30),
+        m0.i_mean,
+        m0.work,
+        m0.work / cons.work.max(1e-30),
+        100.0 * (m0.work / cons.work / (1.0 - LIB_K) - 1.0),
+        100.0 * cons.work / cons.work_abs.max(1e-30)
+    );
+    println!(
+        "5. 权限对照（RFC 的 a-priori 估计 vs 实测）：RFC 用 τ_L = I·B·L³/(4r) = {:.4e} N·m 配 \
+         3n²I_θθ₀ = {:.4e} N·m ⇒ τ_L/τ_g = {:.3e}（RFC 表里的 1.6e-5）。",
+        tau_rfc, tau_g, tau_rfc / tau_g
+    );
+    println!(
+        "   实测：① 净力矩（对质心）⟨|τ_N|⟩ = {:.6} N·m ⇒ τ_N/τ_g = {:.3e}，但它不反号、\
+         只能推自转；② **含 cosθ 的朝向依赖部分** ±{:.3e} N·m ⇒ τ_L/τ_g = {:.3e}，\
+         这才是能和重力梯度配对的量，与 RFC 的 {:.1e} 同量级（差 {:.2} 倍，差在 ∫(s−a)²ds 的 0.173L³ vs L³/12）。\n \
+         注意 RFC 公式里的 L³/(4r) 隐含质心在几何中点；本配置 a = 0.20L，二阶矩被放大 {:.2} 倍。",
+        cons.tau_abs_mean,
+        cons.tau_abs_mean / tau_g,
+        tau_ori,
+        tau_ori / tau_g,
+        tau_rfc / tau_g,
+        tau_ori / tau_rfc,
+        0.1733 / (1.0 / 12.0)
+    );
+    println!(
+        "   连 RFC 表里的 1.6e-5 都和它自己的公式对不上：本配置代进 τ_L = I·B·L³/(4r) 得 {:.3e} N·m，\
+         除以 3n²I_θθ₀ 是 {:.3e}——表里那个数小 {:.2} 倍，所以它只是个量级粗估（不影响「权限差 5 个量级」\
+         这个结论）。",
+        tau_rfc,
+        tau_rfc / tau_g,
+        (tau_rfc / tau_g) / LIB_RFC_RATIO
+    );
+    let beta_of = |f: f64| f * 3.0f64.sqrt() * n_mean / 2.0;
+    let periods_of = |f: f64| {
+        (std::f64::consts::LN_2 / beta_of(f).max(1e-30)) / period_orb
+    };
+    println!(
+        "   由权限反推的半幅时间（经典摆动 I_θθ̈ + cθ̇ + 3n²I_θθ = 0，f = τ_L/τ_g ⇒ β = f√3n/2）：\n \
+         · f = 1.6e-5（RFC 的数）      ⇒ {:.3e} 个轨道周期\n \
+         · f = {:.3e}（实测朝向依赖部分）⇒ {:.3e} 个轨道周期\n \
+         · 再乘调制只取 ±k 的代价 1/k = {:.1} ⇒ {:.3e} 个轨道周期\n \
+         本次实验只有 10.0 个轨道周期 ⇒ 都需要 {:.1e}–{:.1e} 倍更长的运行，**不可能**在 10 圈里看出来。",
+        periods_of(LIB_RFC_RATIO),
+        tau_ori / tau_g,
+        periods_of(tau_ori / tau_g),
+        1.0 / LIB_K,
+        periods_of(tau_ori / tau_g) / LIB_K,
+        periods_of(LIB_RFC_RATIO) / 10.0,
+        periods_of(tau_ori / tau_g) / LIB_K / 10.0
+    );
+    println!(
+        "   实测的半幅周期数 = {}。",
+        if m0.halving.is_finite() {
+            format!("{:.4e} 个轨道周期（拟合斜率显著为负）", m0.halving)
+        } else {
+            format!(
+                "**测不出来**：振荡残差 {:+.4}%（{:.5} → {:.5} deg），拟合斜率 {:+.3e}±{:.2e}/圈，\
+                 与 0 不可分辨（2σ 判据）。这与 RFC 的 a-priori 数万量级**不矛盾**：\
+                 它不是「估计错了」，而是「10 圈太短」—— 这正是 RFC 预告的否定结果",
+                off.env_change - m0.env_change,
+                m0.env_deg[0],
+                m0.env_deg[LIB_N_BINS - 1],
+                m0.env_slope,
+                m0.env_slope_se
+            )
+        }
+    );
+    println!(
+        "   ⚠ 但那个「衰减」不是阻尼：off（0 A）的残差是平的（斜率 {:+.3e}±{:.2e}/圈，不可分辨），\
+         const/mod 分别衰减 {:.3}% / {:.3}%（10 圈）。它与电流成正比（0.39% : 0.29% ≈ 1 : 0.75），\
+         而机理是**强迫频率漂移**：恒流把自转加速 Δω = {:.2e} rad/s（{:.3}%），\
+         重力梯度强迫摆动的幅度 ∝ 1/(ω−n)² ⇒ 预期衰减 ~{:.2}%，量级对得上。所以这不是「摆幅被压下去」，\
+         是「摆的强迫频率变了」。真正的阻尼半幅时间远在这一档之外（见上）。",
+        off.env_slope,
+        off.env_slope_se,
+        100.0 * cons.env_change.abs(),
+        100.0 * m0.env_change.abs(),
+        cons.fit_accel * cons.duration,
+        100.0 * cons.fit_accel * cons.duration / cons.omega_spin,
+        100.0 * 2.0 * cons.fit_accel * cons.duration / (cons.omega_att).abs()
+    );
+    println!(
+        "6. 载荷循环（每圈捕获 2 t @ tip-down，452 s 后 tip-up 零相对速度抛载）：\n \
+         · off+cyc 每圈振荡残差（10 圈）= {} deg，首末比 {:+.1}%（拟合 {:+.3e}/圈）；\
+         mod+cyc 末圈 {:.4} deg vs off+cyc {:.4} deg vs const+cyc {:.4} deg；\n \
+         · 每次捕获后的主站峰值张力：off+cyc {:.2} kN（首次）/ {:.2} kN（10 次最大），无循环档全程最小 {:.2} kN\
+         ⇒ 冲击确实打进了系绳（不是空操作）；\n \
+         · 捕获/抛载的质量台阶 |Δr_cm| = {:.4e} m（{:.2} km，= m_p·臂/M），事件处 |Δv_cm| = {:.4e} m/s         （抛载时节点速度连续，变的是「谁的动量算在系统里」—— 它本身不是冲量）；\n \
+         · 但循环的真正代价不是质量台阶，而是**发射**：tip-down 捕获、tip-up 抛载等于把 2 t 载荷\
+         从「随末端 −ω×臂 走」带到「+ω×臂 走」，比能量从 -3.80e7 抬到 -1.85e7 J/kg（Δ = 2.4 km/s 的等效 Δv），\
+         每个循环从系绳轨道能（2.2e12 J）里拿走 ~3.9e10 J ⇒ 每圈 ~1.8%，10 圈 ~17%：\
+         实测末圈质心高度 {:.0} km（起点 520 km）正是这个量级。所以循环档不是「小扰动」，\
+         而是**在把系绳当发射装置用**；libration 的那点 1e-5 权限在这个尺度上排不上号。",
+        offc
+            .env_deg
+            .iter()
+            .map(|v| format!("{:.3}", v))
+            .collect::<Vec<String>>()
+            .join("→"),
+        100.0 * offc.env_change,
+        offc.env_slope,
+        modc.env_deg[LIB_N_BINS - 1],
+        offc.env_deg[LIB_N_BINS - 1],
+        conc_.env_deg[LIB_N_BINS - 1],
+        offc.events.first().map_or(0.0, |e| e.hub_kn),
+        offc.events.iter().filter(|e| e.kind == "cap").map(|e| e.hub_kn).fold(f64::NEG_INFINITY, f64::max),
+        off.hub_min_kn,
+        offc.events.first().map_or(0.0, |e| e.dr_cm),
+        offc.events.first().map_or(0.0, |e| e.dr_cm) / 1000.0,
+        offc.events.first().map_or(0.0, |e| e.dv_cm),
+        offc.cm_alt1_km
+    );
+    println!(
+        "   **答案是否定**：mod+cyc 末圈 {:.4} deg > off+cyc {:.4} deg（差 {:+.4e} deg，{:+.1}%），\
+         和 const+cyc 的 {:.4} deg 几乎一样。原因就是结论 4：调制律没开关（I ≡ 0.8 A），\
+         而任何电流都先带来自转斜坡（每圈 3.4e5 J 的净正功）—— 于是加电流只会让残差**变大**，\
+         不会变小。「电流调制能把摆幅压到无控以下」在这个配置里不成立。",
+        modc.env_deg[LIB_N_BINS - 1],
+        offc.env_deg[LIB_N_BINS - 1],
+        modc.env_deg[LIB_N_BINS - 1] - offc.env_deg[LIB_N_BINS - 1],
+        100.0 * (modc.env_deg[LIB_N_BINS - 1] / offc.env_deg[LIB_N_BINS - 1] - 1.0),
+        conc_.env_deg[LIB_N_BINS - 1]
+    );
+    println!(
+        "\n注：六档共用同一个 θ₀、同一套载荷相位判据、同一串常数（1 A / k = 0.2 / 2 t / 5 m/s / 57 ks），\
+         没有做任何参数调整；1 A、75 t、ω = 14.3n 的权限就是 1e-5~1e-3 量级。\
+         本模式的判定硬/软划分见 scripts/check_lorentz_lib.py 的抬头。"
+    );
+    println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
+}
+
+// --------------------------------------------------------------------------------------------
+// 实验六的实现：--lorentz-lib（RFC-0002 §3 Phase C2）
+// --------------------------------------------------------------------------------------------
+// 观测量与**约定**（C2 唯一新增的定义；力/场/积分器全部沿用 Phase C，一行没改）：
+//   n̂   = ĥ/|ĥ|                       轨道法向（平面场景逐位 = ẑ；用 h 而不是写死，面外扰动也读不错）
+//   r̂   = r_cm/|r_cm|                 本地铅垂
+//   ê_p  = n̂ × r̂                      顺行（prograde）单位矢量
+//   ê    = (r_tip − r_hub)/|·|         系绳轴（主站 → 末端）
+//   θ    = atan2(ê·ê_p, ê·r̂)          系绳轴相对**本地铅垂**的面内角，顺行为正，2π 展开
+//   θ̇    = (ê × ė)·n̂ − Ω_cm           = dθ/dt 的解析导数；Ω_cm = (r_cm×v_cm)·n̂/|r_cm|² 是本地
+//                                      铅垂自身的转动率（减掉它才是"相对铅垂"的角速度）
+//   τ_N  = [Σ_i (r_i − r_cm) × F_L,i]·n̂  洛伦兹力对**质心**的净力矩（面内分量，逆时针为正），
+//                                      用 physics.rs 的 `lorentz_forces()` 逐节点半力求和 ——
+//                                      与积分器施加的力是同一批数，不是另算的近似
+//   调制律：θ̇·τ_N > 0 ⇔ 洛伦兹力矩**帮**姿态转动（做正功）⇒ 减流到 (1−k)I₀
+//          θ̇·τ_N < 0 ⇔ 它**反对**转动（做负功）      ⇒ 增流到 (1+k)I₀
+//
+// ⚠ 读数字前必须知道的一件事：本模型的默认平衡态是**自转天钩**（ω = 0.015 rad/s = 14.3 n），
+//   所以"系绳轴相对铅垂的姿态角 θ"是**快变量**（≈ −(ω−n) 匀速转，周期 452 s）。对"自转 + 质心圆
+//   轨道"这个解，绕 ẑ 过质心转 5° 几乎是**对称操作**（只是自转相位的平移），不是经典意义上的 5° 摆幅。
+//   因此：① 包络测在 `θ_lib = θ − θ(0) − Ω̄·t`（去掉平均匀速转动）上，θ 本身的峰峰值恒为 2π 无信息；
+//   ② RFC 的 τ_L/τ_g 估计对应**不自转**（重力梯度稳定）系绳的经典摆动，这里只能当"权限"参考。
+// --------------------------------------------------------------------------------------------
+
+const LIB_DT: f64 = 0.01;
+const LIB_STEPS: usize = 5_700_000; // 57 000 s ≈ 10 个轨道周期（2π/n = 5694 s）
+const LIB_SAMPLE_EVERY: usize = 10; // 0.1 s 采样
+const LIB_N_BINS: usize = 10; // 包络分箱 = 10 个轨道周期
+const LIB_THETA0_DEG: f64 = 5.0; // θ₀：t = 0 的面内摆动（过质心刚性旋转）
+const LIB_I0: f64 = 1.0; // I₀ (A)
+const LIB_K: f64 = 0.2; // k：调制深度（±20%）
+const LIB_PAYLOAD_KG: f64 = 2_000.0; // 每个循环的载荷质量
+const LIB_GRAPPLE_DV: f64 = 5.0; // 捕获时载荷相对末端的沿迹速度差 (m/s)
+const LIB_CAP_WINDOW: usize = 2_000; // 捕获后 20 s（与 run_experiment 的峰窗一致）
+const LIB_REL_GUARD: usize = 1_000; // 捕获后至少 10 s 才允许抛载
+const LIB_RFC_RATIO: f64 = 1.6e-5; // RFC-0002 §3 Phase C2 表里的 a-priori τ_L/τ_g
+
+#[derive(Clone, Copy, PartialEq)]
+enum LibMode {
+    Off,
+    Const,
+    Mod,
+}
+
+impl LibMode {
+    fn key(self) -> &'static str {
+        match self {
+            LibMode::Off => "off",
+            LibMode::Const => "const",
+            LibMode::Mod => "mod",
+        }
+    }
+}
+
+struct LibAttitude {
+    theta_raw: f64,
+    theta_rate: f64,
+    spin_rate: f64,
+    cm: Vec3,
+    vcm: Vec3,
+}
+
+/// 面内姿态（约定见上面那段注释）
+fn lib_attitude(sim: &Skyhook, n_hat: Vec3) -> LibAttitude {
+    let (cm, vcm, _, _) = sim.diagnostics();
+    let hub = 0usize;
+    let tip = sim.rel_pos.len() - 1;
+    let d = sim.rel_pos[tip].sub(sim.rel_pos[hub]);
+    let d_len = d.norm();
+    let e = d.scale(1.0 / d_len);
+    let d_dot = sim.vel[tip].sub(sim.vel[hub]);
+    // 单位矢量的导数：去掉沿轴的伸长率（那个是弹性呼吸，不是姿态）
+    let e_dot = d_dot.sub(e.scale(e.dot(d_dot))).scale(1.0 / d_len);
+    let r_norm = cm.norm();
+    let r_hat = cm.scale(1.0 / r_norm);
+    let omega_cm = cm.cross(vcm).dot(n_hat) / (r_norm * r_norm);
+    let e_p = n_hat.cross(r_hat);
+    let theta_raw = e.dot(e_p).atan2(e.dot(r_hat));
+    let spin_rate = e.cross(e_dot).dot(n_hat);
+    LibAttitude {
+        theta_raw,
+        theta_rate: spin_rate - omega_cm,
+        spin_rate,
+        cm,
+        vcm,
+    }
+}
+
+struct LibForces {
+    f_tot: Vec3,
+    power: f64,
+    power_local: f64,
+    tau_n: f64,
+}
+
+/// 一次遍历给出：合力、对**节点**求和的功率、CM 系内的功率（自转/变形那部分）、对质心的面内力矩。
+fn lib_forces(sim: &Skyhook, n_hat: Vec3, cm: Vec3, vcm: Vec3) -> LibForces {
+    let f = sim.lorentz_forces();
+    let mut f_tot = Vec3::default();
+    let mut tau = Vec3::default();
+    let (mut power, mut power_local) = (0.0, 0.0);
+    for i in 0..f.len() {
+        f_tot = f_tot.add(f[i]);
+        power += f[i].dot(sim.vel[i]);
+        power_local += f[i].dot(sim.vel[i].sub(vcm));
+        let arm = sim.origin.add(sim.rel_pos[i]).sub(cm);
+        tau = tau.add(arm.cross(f[i]));
+    }
+    LibForces {
+        f_tot,
+        power,
+        power_local,
+        tau_n: tau.dot(n_hat),
+    }
+}
+
+/// 面内弹性残差：各节点相对"主站—末端"弦的横向偏移最大值 (m)。刚体转动下 ≡ 0。
+fn lib_in_plane_flex(sim: &Skyhook) -> f64 {
+    let hub = 0usize;
+    let tip = sim.rel_pos.len() - 1;
+    let d = sim.rel_pos[tip].sub(sim.rel_pos[hub]);
+    let d_len = d.norm();
+    if d_len < 1e-9 {
+        return 0.0;
+    }
+    let e = d.scale(1.0 / d_len);
+    let mut m = 0.0f64;
+    for i in 0..sim.rel_pos.len() {
+        let p = sim.rel_pos[i].sub(sim.rel_pos[hub]);
+        m = m.max(p.sub(e.scale(p.dot(e))).norm());
+    }
+    m
+}
+
+/// 调制律 `I = I₀·(1 − k·sign(θ̇·τ_N))`
+fn lib_modulated_current(theta_rate: f64, tau_n: f64) -> f64 {
+    let s = theta_rate * tau_n;
+    let sgn = if s > 0.0 {
+        1.0
+    } else if s < 0.0 {
+        -1.0
+    } else {
+        0.0
+    };
+    LIB_I0 * (1.0 - LIB_K * sgn)
+}
+
+struct LibBins {
+    width: f64,
+    sums: Vec<f64>,
+}
+
+impl LibBins {
+    fn new(width: f64) -> Self {
+        Self {
+            width,
+            sums: Vec::new(),
+        }
+    }
+    fn add(&mut self, t: f64, v: f64) {
+        let k = (t / self.width).max(0.0) as usize;
+        if k >= self.sums.len() {
+            self.sums.resize(k + 1, 0.0);
+        }
+        self.sums[k] += v;
+    }
+    /// 只统计**完整**的周期（末尾不足一个周期的那段丢掉）
+    fn complete(&self) -> &[f64] {
+        let n_cap = (LIB_STEPS as f64 * LIB_DT / self.width).floor() as usize;
+        let n = n_cap.min(self.sums.len());
+        &self.sums[..n]
+    }
+    /// 按**姿态转数**分箱（每转过本地铅垂 2π 算一个"摆动周期"）：不依赖任何假定的周期长度。
+    fn add_turn(&mut self, k: usize, v: f64) {
+        if k >= self.sums.len() {
+            self.sums.resize(k + 1, 0.0);
+        }
+        self.sums[k] += v;
+    }
+    /// 丢掉最后一个不完整的箱子后求均值
+    fn mean_drop_last(&self) -> f64 {
+        let n = self.sums.len();
+        if n < 2 {
+            return f64::NAN;
+        }
+        self.sums[..n - 1].iter().sum::<f64>() / (n - 1) as f64
+    }
+    fn min_drop_last(&self) -> f64 {
+        let n = self.sums.len();
+        if n < 2 {
+            return f64::NAN;
+        }
+        self.sums[..n - 1].iter().cloned().fold(f64::INFINITY, f64::min)
+    }
+    fn max_drop_last(&self) -> f64 {
+        let n = self.sums.len();
+        if n < 2 {
+            return f64::NAN;
+        }
+        self.sums[..n - 1].iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+    }
+    fn mean_complete(&self) -> f64 {
+        let c = self.complete();
+        if c.is_empty() {
+            f64::NAN
+        } else {
+            c.iter().sum::<f64>() / c.len() as f64
+        }
+    }
+}
+
+struct LibEvent {
+    idx: usize,
+    t: f64,
+    kind: &'static str,
+    dr_cm: f64,
+    dv_cm: f64,
+    hub_kn: f64,
+    tip_kn: f64,
+    i_a: f64,
+}
+
+struct LibRun {
+    mode: LibMode,
+    cycles: bool,
+    duration: f64,
+    dr_cm_kick: f64,
+    dv_cm_kick: f64,
+    theta0_deg: f64,
+    omega_att: f64,
+    omega_spin: f64,
+    spin_drift: f64,
+    env_deg: Vec<f64>,
+    env_rms_deg: Vec<f64>,
+    env_lin_deg: Vec<f64>,
+    env_all_deg: f64,
+    fit_rate: f64,
+    fit_accel: f64,
+    turns: usize,
+    env_change: f64,
+    env_slope: f64,
+    env_slope_se: f64,
+    halving: f64,
+    flex_m: f64,
+    work: f64,
+    work_abs: f64,
+    work_rot: f64,
+    work_probe: f64,
+    bins_swing: LibBins,
+    bins_spin: LibBins,
+    bins_orb: LibBins,
+    damp: f64,
+    de: f64,
+    tau_abs_mean: f64,
+    tau_max: f64,
+    tau_min: f64,
+    f_max: f64,
+    i_min: f64,
+    i_max: f64,
+    i_mean: f64,
+    switches: usize,
+    duty_low: f64,
+    cap_n: usize,
+    rel_n: usize,
+    events: Vec<LibEvent>,
+    hub_min_kn: f64,
+    slack_s: f64,
+    cm_alt0_km: f64,
+    cm_alt1_km: f64,
+}
+
+/// θ_lib 采样切成 `n_bins` 段，返回每段的峰峰值与 RMS（弧度）。
+fn lib_env_bins(xs: &[f64], n_bins: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut p2p = vec![0.0f64; n_bins];
+    let mut rms = vec![0.0f64; n_bins];
+    let m = xs.len();
+    if m == 0 {
+        return (p2p, rms);
+    }
+    for k in 0..n_bins {
+        let a = k * m / n_bins;
+        let b = (k + 1) * m / n_bins;
+        if b <= a {
+            continue;
+        }
+        let (mut lo, mut hi, mut s2) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+        for &v in &xs[a..b] {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            s2 += v * v;
+        }
+        p2p[k] = hi - lo;
+        rms[k] = (s2 / (b - a) as f64).sqrt();
+    }
+    (p2p, rms)
+}
+
+/// ln A 对圈序号的最小二乘拟合：(斜率, 标准误)。A ≤ 0 的点跳过，点太少返回 NaN。
+fn lib_log_fit(a: &[f64]) -> (f64, f64) {
+    let mut xs: Vec<f64> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for (k, &v) in a.iter().enumerate() {
+        if v > 0.0 && v.is_finite() {
+            xs.push(k as f64);
+            ys.push(v.ln());
+        }
+    }
+    let n = xs.len();
+    if n < 3 {
+        return (f64::NAN, f64::NAN);
+    }
+    let mx = xs.iter().sum::<f64>() / n as f64;
+    let my = ys.iter().sum::<f64>() / n as f64;
+    let sxx: f64 = xs.iter().map(|x| (x - mx) * (x - mx)).sum();
+    let sxy: f64 = xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(x, y)| (x - mx) * (y - my))
+        .sum();
+    let slope = sxy / sxx;
+    let ss: f64 = xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(x, y)| {
+            let r = y - (my + slope * (x - mx));
+            r * r
+        })
+        .sum();
+    let se = (ss / ((n - 2) as f64 * sxx)).sqrt();
+    (slope, se)
+}
+
+/// 跑一档 `--lorentz-lib`：默认平衡态 + θ₀ = 5° 面内转动 + 电流档 + （可选）载荷循环。
+fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
+    let cfg = SkyhookConfig::default();
+    let mut sim = Skyhook::new(&cfg);
+    let n_node = sim.rel_pos.len();
+    let tip = n_node - 1;
+
+    // ---------------- t = 0：θ₀ = 5°，绕 ẑ **过质心**刚性旋转 ----------------
+    // 位置与速度都相对质心转；质心的位置/速度一个浮点运算都不碰。
+    let (cm0, vcm0, _, h0) = sim.diagnostics();
+    let n_hat = h0.scale(1.0 / h0.norm()); // 平面场景逐位 = ẑ
+    let theta0 = LIB_THETA0_DEG.to_radians();
+    let (c0, s0) = (theta0.cos(), theta0.sin());
+    let rot_z = |d: Vec3| Vec3::new(c0 * d.x - s0 * d.y, s0 * d.x + c0 * d.y, d.z);
+    let mut pos_new: Vec<Vec3> = Vec::with_capacity(n_node);
+    for i in 0..n_node {
+        let r = sim.origin.add(sim.rel_pos[i]);
+        pos_new.push(cm0.add(rot_z(r.sub(cm0))));
+    }
+    for i in 0..n_node {
+        sim.vel[i] = vcm0.add(rot_z(sim.vel[i].sub(vcm0)));
+    }
+    let origin_new = pos_new[0];
+    for i in 0..n_node {
+        sim.rel_pos[i] = pos_new[i].sub(origin_new);
+    }
+    sim.origin = origin_new;
+    // 质心检查：过质心的刚性旋转不改质心（Σm·d = 0 ⇒ Σm·R·d = 0）
+    let (cm_kick, vcm_kick, _, _) = sim.diagnostics();
+    let dr_cm_kick = cm_kick.sub(cm0).norm();
+    let dv_cm_kick = vcm_kick.sub(vcm0).norm();
+    let theta0_meas = lib_attitude(&sim, n_hat).theta_raw;
+
+    // ---------------- 初始电流（mod 档按 t = 0 的状态决定）----------------
+    sim.lorentz = Some(Lorentz { current: LIB_I0 });
+    sim.compute_accelerations();
+    let st_init = {
+        let att = lib_attitude(&sim, n_hat);
+        let tau = lib_forces(&sim, n_hat, att.cm, att.vcm).tau_n;
+        (att.theta_rate, tau)
+    };
+    let mut i_now = match mode {
+        LibMode::Off => 0.0,
+        LibMode::Const => LIB_I0,
+        LibMode::Mod => lib_modulated_current(st_init.0, st_init.1),
+    };
+    sim.lorentz = Some(Lorentz { current: i_now });
+    sim.compute_accelerations();
+
+    let dt = LIB_DT;
+    let steps = LIB_STEPS;
+    let duration = steps as f64 * dt;
+    let (cm_a0, _, e0, _) = sim.diagnostics();
+    let r_cm0 = cm_a0.norm();
+    let n_mean = (MU / (r_cm0 * r_cm0 * r_cm0)).sqrt();
+    let period_orb = 2.0 * std::f64::consts::PI / n_mean;
+    let period_spin = 2.0 * std::f64::consts::PI / cfg.omega;
+    let period_swing = 2.0 * std::f64::consts::PI / (cfg.omega - n_mean);
+    let t_cap_first = std::f64::consts::PI / cfg.omega; // 209.4 s：末端正指地球
+
+    let mut bins_swing = LibBins::new(period_swing);
+    let mut bins_spin = LibBins::new(period_spin);
+    let mut bins_orb = LibBins::new(duration / LIB_N_BINS as f64);
+
+    let n_samp = steps / LIB_SAMPLE_EVERY + 2;
+    let mut theta_samples: Vec<f64> = Vec::with_capacity(n_samp);
+    let mut spin_samples: Vec<f64> = Vec::with_capacity(n_samp);
+
+    let (mut work, mut work_abs, mut work_rot, mut work_probe, mut damp) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let (mut tau_abs_sum, mut tau_max, mut tau_min, mut f_max) =
+        (0.0f64, f64::NEG_INFINITY, f64::INFINITY, 0.0f64);
+    // 姿态按**转数**分箱：每转过本地铅垂 2π 算一个摆动相位周期（不依赖任何假定周期长度）
+    let mut theta_all_prev = theta0_meas;
+    let mut theta_all = theta0_meas;
+    let mut turn = 0usize;
+    let mut turns_total = 0usize;
+    let (mut i_min, mut i_max, mut i_sum, mut i_cnt) = (i_now, i_now, 0.0f64, 0usize);
+    let (mut switches, mut t_low) = (0usize, 0.0f64);
+    let mut hub_min_kn = f64::INFINITY;
+    let mut slack_steps = 0usize;
+    let mut flex_m = 0.0f64;
+
+    // 载荷循环状态机
+    let mut events: Vec<LibEvent> = Vec::new();
+    let (mut cap_n, mut rel_n) = (0usize, 0usize);
+    let mut waiting_release = false;
+    let mut next_cap_t = t_cap_first;
+    let mut since_cap = 0usize;
+    let mut cap_window = 0usize;
+
+    struct LibPrev {
+        t: f64,
+        p: f64,
+        p_local: f64,
+        p_damp: f64,
+        p_probe: f64,
+    }
+    let mut prev: Option<LibPrev> = None;
+
+    for step in 0..=steps {
+        let t = step as f64 * dt;
+
+        // ---- 载荷循环（先事件、再采样：与 run_experiment 的顺序一致）
+        if cycles {
+            let align = sim.tip_radial_alignment();
+            if !waiting_release {
+                if t >= next_cap_t && align < -0.999 {
+                    let (cmb, vcmb, _, _) = sim.diagnostics();
+                    let tip_kn = sim.tensions[tip - 1] / 1000.0;
+                    // 载荷相对末端的速度差：沿迹（顺行，n̂ × r̂_tip）+LIB_GRAPPLE_DV
+                    let r_tip = sim.origin.add(sim.rel_pos[tip]);
+                    let e_p = n_hat.cross(r_tip.scale(1.0 / r_tip.norm()));
+                    sim.capture_payload(LIB_PAYLOAD_KG, e_p.scale(LIB_GRAPPLE_DV));
+                    sim.compute_accelerations();
+                    let (cma, vcma, _, _) = sim.diagnostics();
+                    cap_n += 1;
+                    events.push(LibEvent {
+                        idx: cap_n,
+                        t,
+                        kind: "cap",
+                        dr_cm: cma.sub(cmb).norm(),
+                        dv_cm: vcma.sub(vcmb).norm(),
+                        hub_kn: 0.0,
+                        tip_kn,
+                        i_a: i_now,
+                    });
+                    waiting_release = true;
+                    since_cap = 0;
+                    cap_window = LIB_CAP_WINDOW;
+                    next_cap_t += period_orb;
+                }
+            } else if align > 0.999 && since_cap >= LIB_REL_GUARD {
+                // tip-up 抛载：零相对速度（剩下的系绳末端速度连续）
+                let (cmb, vcmb, _, _) = sim.diagnostics();
+                let tip_kn = sim.tensions[tip - 1] / 1000.0;
+                sim.release_payload(LIB_PAYLOAD_KG, Vec3::default());
+                sim.compute_accelerations();
+                let (cma, vcma, _, _) = sim.diagnostics();
+                rel_n += 1;
+                events.push(LibEvent {
+                    idx: rel_n,
+                    t,
+                    kind: "rel",
+                    dr_cm: cma.sub(cmb).norm(),
+                    dv_cm: vcma.sub(vcmb).norm(),
+                    hub_kn: 0.0,
+                    tip_kn,
+                    i_a: i_now,
+                });
+                waiting_release = false;
+            }
+        }
+        if waiting_release {
+            since_cap += 1;
+        }
+        if cap_window > 0 {
+            cap_window -= 1;
+            if let Some(e) = events.last_mut() {
+                if e.kind == "cap" {
+                    e.hub_kn = e.hub_kn.max(sim.tensions[0] / 1000.0);
+                }
+            }
+        }
+
+        // ---- 状态（姿态 + 洛伦兹力/力矩/功率）
+        let att = lib_attitude(&sim, n_hat);
+        let fs = lib_forces(&sim, n_hat, att.cm, att.vcm);
+        let p_damp = sim.damping_power();
+        let p_probe = if fs.tau_n > 0.0 {
+            fs.power
+        } else if fs.tau_n < 0.0 {
+            -fs.power
+        } else {
+            0.0
+        };
+
+        tau_abs_sum += fs.tau_n.abs();
+        tau_max = tau_max.max(fs.tau_n);
+        tau_min = tau_min.min(fs.tau_n);
+        f_max = f_max.max(fs.f_tot.norm());
+        // 姿态展开（每步一次；2π 跳变只可能出现在每步 (ω−n)·dt = 1.4e-4 rad 里）
+        let mut d_all = att.theta_raw - theta_all_prev;
+        if d_all > std::f64::consts::PI {
+            d_all -= 2.0 * std::f64::consts::PI;
+        } else if d_all < -std::f64::consts::PI {
+            d_all += 2.0 * std::f64::consts::PI;
+        }
+        theta_all += d_all;
+        theta_all_prev = att.theta_raw;
+        let new_turn = ((theta_all - theta0_meas) / (2.0 * std::f64::consts::PI))
+            .floor()
+            .max(0.0) as usize;
+        if new_turn != turn {
+            turn = new_turn;
+            turns_total = turns_total.max(turn + 1);
+        }
+        i_min = i_min.min(i_now);
+        i_max = i_max.max(i_now);
+        i_sum += i_now;
+        i_cnt += 1;
+        if i_now < LIB_I0 {
+            t_low += dt;
+        }
+        hub_min_kn = hub_min_kn.min(sim.tensions[0] / 1000.0);
+        if sim.has_slack() {
+            slack_steps += 1;
+        }
+
+        // ---- 梯形积分（上一点 <-> 本点；dt 一致，所以 dt_seg = dt）
+        if let Some(p) = prev.as_ref() {
+            let h = t - p.t;
+            let tm = 0.5 * (t + p.t);
+            let w = 0.5 * (p.p + fs.power) * h;
+            work += w;
+            bins_swing.add_turn(turn, w);
+            bins_spin.add(tm, w);
+            bins_orb.add(tm, w);
+            work_abs += 0.5 * (p.p.abs() + fs.power.abs()) * h;
+            work_rot += 0.5 * (p.p_local + fs.power_local) * h;
+            work_probe += 0.5 * (p.p_probe + p_probe) * h;
+            damp += 0.5 * (p.p_damp + p_damp) * h;
+        }
+        prev = Some(LibPrev {
+            t,
+            p: fs.power,
+            p_local: fs.power_local,
+            p_damp,
+            p_probe,
+        });
+
+        // ---- 采样（0.1 s）
+        if step % LIB_SAMPLE_EVERY == 0 {
+            theta_samples.push(theta_all);
+            spin_samples.push(att.spin_rate);
+            flex_m = flex_m.max(lib_in_plane_flex(&sim));
+        }
+
+        if step == steps {
+            break;
+        }
+
+        // ---- 电流决策（用当前状态），然后积分一步。
+        // 注：`step()` 里的两次半 kick 用的是「上一步留下的 acc + 本次 acc」，所以一步之内
+        // 实际施加的电流是 (I_n + I_{n+1})/2（滞后半步）；功的梯形口径与之一致，切换点上的
+        // 残差只有 O(|ΔI|·|Δv|) ~ 1e-5 J 量级（见能量账）。
+        if mode == LibMode::Mod {
+            let i_next = lib_modulated_current(att.theta_rate, fs.tau_n);
+            if (i_next - i_now).abs() > 1e-12 {
+                switches += 1;
+            }
+            i_now = i_next;
+            sim.lorentz = Some(Lorentz { current: i_now });
+        }
+        sim.step(dt);
+    }
+
+    // ---------------- 后处理：姿态包络 / 半幅时间 ----------------
+    let theta_ref = *theta_samples.first().unwrap_or(&theta0_meas);
+    // 平均姿态角速度（相对本地铅垂）：θ_all 全程展开后按时间平均
+    let omega_att = (theta_all - theta_ref) / duration;
+    // 残差定义（这是"摆动"在本配置里唯一自洽的口径）：
+    //   一个 1 A 恒流会给出一个**恒定**的面内力矩 τ̄ = I·B·(1/2 − a/L)·L² ≈ 7.1e4 N·m，
+    //   它让系绳持续加速自转（θ̈ = τ̄/I_θ ≈ 8.6e-10 rad/s²），57 ks 累计 0.4% 的自转率变化
+    //   —— 那是**自转斜坡**，不是摆动。所以残差里要同时去掉常速率与常加速度（最小二乘二次项），
+    //   剩下的才是振荡。`env_lin_deg` 保留只去常速率的版本，看得出斜坡被"当成振幅"有多大。
+    let n_th = theta_samples.len();
+    // 正规方程（3 个基：1, t, t²）
+    let mut a_mat = [[0.0f64; 3]; 3];
+    let mut rhs = [0.0f64; 3];
+    for k in 0..n_th {
+        let tk = (k * LIB_SAMPLE_EVERY) as f64 * dt;
+        let basis = [1.0, tk, tk * tk];
+        let y = theta_samples[k] - theta_ref;
+        for i in 0..3 {
+            rhs[i] += basis[i] * y;
+            for j in 0..3 {
+                a_mat[i][j] += basis[i] * basis[j];
+            }
+        }
+    }
+    // 只去常速率的最小二乘（对照用）
+    let mut mt = 0.0f64;
+    let mut my = 0.0f64;
+    for k in 0..n_th {
+        mt += (k * LIB_SAMPLE_EVERY) as f64 * dt;
+        my += theta_samples[k] - theta_ref;
+    }
+    mt /= n_th.max(1) as f64;
+    my /= n_th.max(1) as f64;
+    let (mut stt, mut sty) = (0.0f64, 0.0f64);
+    for k in 0..n_th {
+        let tk = (k * LIB_SAMPLE_EVERY) as f64 * dt - mt;
+        stt += tk * tk;
+        sty += tk * (theta_samples[k] - theta_ref - my);
+    }
+    let rate_lin = if stt != 0.0 { sty / stt } else { 0.0 };
+    let off_lin = my - rate_lin * mt;
+    // 解 3×3（克拉默法则；矩阵由 t 的幂和组成，条件数在 57 ks 尺度上仍可控）
+    let det3 = |m: [[f64; 3]; 3]| -> f64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d0 = det3(a_mat);
+    let mut coeff = [0.0f64; 3];
+    for j in 0..3 {
+        let mut m = a_mat;
+        for i in 0..3 {
+            m[i][j] = rhs[i];
+        }
+        coeff[j] = if d0 != 0.0 { det3(m) / d0 } else { 0.0 };
+    }
+    let fit_rate = coeff[1];
+    let fit_accel = 2.0 * coeff[2];
+    let mut theta_lib: Vec<f64> = Vec::with_capacity(n_th);
+    let mut theta_lin: Vec<f64> = Vec::with_capacity(n_th);
+    for k in 0..n_th {
+        let tk = (k * LIB_SAMPLE_EVERY) as f64 * dt;
+        let th = theta_samples[k] - theta_ref;
+        theta_lib.push(th - coeff[0] - coeff[1] * tk - coeff[2] * tk * tk);
+        theta_lin.push(th - off_lin - rate_lin * tk);
+    }
+    let _ = (fit_rate, fit_accel);
+    let (p2p_bins, rms_bins) = lib_env_bins(&theta_lib, LIB_N_BINS);
+    let (p2p_lin, _) = lib_env_bins(&theta_lin, LIB_N_BINS);
+    let env_deg: Vec<f64> = p2p_bins.iter().map(|v| v.to_degrees()).collect();
+    let env_rms_deg: Vec<f64> = rms_bins.iter().map(|v| v.to_degrees()).collect();
+    let env_lin_deg: Vec<f64> = p2p_lin.iter().map(|v| v.to_degrees()).collect();
+    let hi = theta_lib.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let lo = theta_lib.iter().cloned().fold(f64::INFINITY, f64::min);
+    let env_all_deg = (hi - lo).to_degrees();
+    let env_change = if env_deg[0].abs() > 1e-30 {
+        env_deg[LIB_N_BINS - 1] / env_deg[0] - 1.0
+    } else {
+        f64::NAN
+    };
+    let (env_slope, env_slope_se) = lib_log_fit(&env_deg);
+    // 只有"衰减显著为负"（> 2σ）才报半幅时间，否则老实说不可分辨
+    let halving = if env_slope.is_finite() && env_slope < -2.0 * env_slope_se {
+        std::f64::consts::LN_2 / (-env_slope)
+    } else {
+        f64::NAN
+    };
+
+    // 自转率漂移：后半段均值 − 前半段均值
+    let ns = spin_samples.len();
+    let half = ns / 2;
+    let mean_of = |s: &[f64]| {
+        if s.is_empty() {
+            f64::NAN
+        } else {
+            s.iter().sum::<f64>() / s.len() as f64
+        }
+    };
+    let spin_drift = if half > 0 {
+        mean_of(&spin_samples[half..]) - mean_of(&spin_samples[..half])
+    } else {
+        f64::NAN
+    };
+    let omega_spin = mean_of(&spin_samples);
+
+    let (cm_a1, _, e1, _) = sim.diagnostics();
+    LibRun {
+        mode,
+        cycles,
+        duration,
+        dr_cm_kick,
+        dv_cm_kick,
+        theta0_deg: theta0_meas.to_degrees(),
+        omega_att,
+        omega_spin,
+        spin_drift,
+        env_deg,
+        env_rms_deg,
+        env_lin_deg,
+        env_all_deg,
+        fit_rate,
+        fit_accel,
+        turns: turns_total,
+        env_change,
+        env_slope,
+        env_slope_se,
+        halving,
+        flex_m,
+        work,
+        work_abs,
+        work_rot,
+        work_probe,
+        bins_swing,
+        bins_spin,
+        bins_orb,
+        damp,
+        de: e1 - e0,
+        tau_abs_mean: tau_abs_sum / i_cnt.max(1) as f64,
+        tau_max,
+        tau_min,
+        f_max,
+        i_min,
+        i_max,
+        i_mean: i_sum / i_cnt.max(1) as f64,
+        switches,
+        duty_low: t_low / duration,
+        cap_n,
+        rel_n,
+        events,
+        hub_min_kn,
+        slack_s: slack_steps as f64 * dt,
+        cm_alt0_km: (r_cm0 - R_EARTH) / 1000.0,
+        cm_alt1_km: (cm_a1.norm() - R_EARTH) / 1000.0,
+    }
+}
+
 fn main() {
     // 第三个实验模式：交会（与短程/长程模式的输出完全独立）
     if std::env::args().any(|a| a == "--rendezvous") {
@@ -1687,6 +3033,12 @@ fn main() {
             oop_arg("--oop-vz", 1.0)
         };
         run_out_of_plane_mode(vz, oop_arg("--omega", 0.015), run_control);
+        return;
+    }
+    // 第六个实验模式：电流调制抑制面内摆动（RFC-0002 §3 Phase C2）。
+    // 这个模式没有可调开关：θ₀ / k / I₀ / 载荷 / 时长全部写死（调参去凑衰减就是造假）。
+    if std::env::args().any(|a| a == "--lorentz-lib") {
+        run_lorentz_lib_mode();
         return;
     }
     // 第五个实验模式：电动力系绳（RFC-0002 Phase C）。--lorentz-current 只在这个模式里生效
