@@ -132,4 +132,5 @@ Firefox, posts the HUD text and canvas PNGs back, and fails on any console error
 * No license file yet.
 
 Full details, formulas and acceptance tables: [`docs/HANDOVER.md`](docs/HANDOVER.md).
-Design proposal for the next phases (workspace/wasm, full-range rendezvous): [`docs/rfcs/RFC-0001.md`](docs/rfcs/RFC-0001.md).
+Design proposals: [`RFC-0001`](docs/rfcs/RFC-0001.md) (workspace/wasm/full-range rendezvous, done)
+and [`RFC-0002`](docs/rfcs/RFC-0002.md) (3D extension: Vec3 core, out-of-plane modes, electrodynamic tether).
