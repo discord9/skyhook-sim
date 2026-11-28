@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""对照 scripts/baseline-2d.json 校验 2D 物理量是否在 1e-9 相对误差内一致。
+"""【排查工具，非验收门禁】对照 scripts/baseline-2d.json 看 2D 物理量是否漂了。
 
 判据是"同一套物理"，不是"同一串字节"：逐位不变既证明不了 3D 正确，也会禁止 `hypot`、
 求和重排这类合法改写（见 RFC-0002 §2）。所以这里比的是各列 sum/min/max 与定点采样值的
