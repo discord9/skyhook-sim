@@ -7,10 +7,6 @@
 //   [48] 主站半径  [49] 末端半径  [50] 末端角  [51] T_hub/T_nom  [52..55) 三层开关  [55] 末端质量
 
 const WASM_URL = 'skyhook_wasm.wasm';
-// 数据源：缺省走浏览器内 wasm（发布物/单文件版）；?src=native 时由 skyhook-serve 推流。
-const QS = new URLSearchParams(location.search);
-const SRC = QS.get('src') === 'native' ? 'native' : 'wasm';
-const NATIVE_MODE = QS.get('mode') === 'long' ? 'long' : 'short';
 const R_EARTH = 6.371e6;                 // 与 skyhook-core::physics 一致
 const SPEEDS = { 1: 50, 5: 250, 20: 1000 }; // 每帧物理步数（dt = 10 ms/步）
 const HISTORY_MS = 30_000;               // （保留）墙钟参考
@@ -71,14 +67,6 @@ function initViews() {
 }
 
 const snapshot = () => S.be.snapshot();
-
-function hexToF64(hex) {
-  const n = hex.length >> 1;
-  if (n !== 56 * 8) throw new Error('快照长度不对: ' + n + ' 字节');
-  const bytes = new Uint8Array(n);
-  for (let i = 0; i < n; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
-  return new Float64Array(bytes.buffer);
-}
 
 const nx = (s, i) => s[16 + 2 * i];
 const ny = (s, i) => s[17 + 2 * i];
@@ -450,30 +438,6 @@ function wasmBackend(ex, sim) {
   };
 }
 
-function nativeBackend() {
-  let snap = new Float64Array(56);
-  const ctl = (body) => fetch('/control', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  }).catch((e) => err('control', String(e)));
-  const speedX = () => Number($('sel-speed')?.value) || 20;
-  const es = new EventSource(`/stream?mode=${NATIVE_MODE}&speed=${speedX()}`);
-  es.onmessage = (ev) => { try { snap = hexToF64(ev.data); } catch (e) { err('sse', String(e)); } };
-  es.onerror = () => { /* EventSource 自己会重连；断线时页面保持最后一帧 */ };
-  return {
-    kind: 'native',
-    step() {},                                     // 服务端推进，页面只渲染
-    snapshot: () => snap,
-    capture: (m, dx, dy) => ctl({ cmd: 'capture', mass: m, dvx: dx, dvy: dy }),
-    release: (m) => ctl({ cmd: 'release', mass: m }),
-    setControls: (sp, ce, br) => ctl({ cmd: 'layers', spinal: sp, cerebellum: ce, brain: br }),
-    setAutoCapture: (on) => ctl({ cmd: 'auto_capture', on: !!on }),
-    setSpeed: (x) => ctl({ cmd: 'speed', speed: x }),
-    setPaused: (p) => ctl({ cmd: p ? 'pause' : 'resume' }),
-    reset: () => ctl({ cmd: 'reset' }),
-    free: () => es.close(),
-  };
-}
-
 const api = {
   frames: () => S.frames,
   hud: () => hudEl.textContent,
@@ -584,7 +548,7 @@ function frame(now) {
     drawScope(s, now);
     drawCharts(now);
     hudEl.textContent = hudText(s);
-    statusEl.textContent = `#${S.frames} · ${S.steps} 步/帧 · ${S.running ? '运行' : '暂停'} · ${S.be.kind === 'native' ? '原生 SSE' + (NATIVE_MODE === 'long' ? '/long' : '/short') : 'wasm'}`;
+    statusEl.textContent = `#${S.frames} · ${S.steps} 步/帧 · ${S.running ? '运行' : '暂停'} · wasm`;
     harnessTick(now);
   } catch (e) {
     statusEl.textContent = 'ERROR: ' + (e && e.message ? e.message : e);
@@ -596,10 +560,7 @@ function frame(now) {
 }
 
 async function boot() {
-  if (SRC === 'native') {
-    if (!('EventSource' in window)) throw new Error('浏览器不支持 EventSource');
-    S.be = nativeBackend();
-  } else {
+  {
     const { instance } = await loadWasm();
     const ex = instance.exports;
     for (const k of ['sim_new', 'sim_free', 'sim_reset', 'sim_step_n', 'sim_capture', 'sim_release',

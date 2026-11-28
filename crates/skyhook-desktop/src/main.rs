@@ -1,0 +1,494 @@
+//! 桌面端：原生 Rust + egui 的三视口查看器。
+//!
+//! 直接复用 `skyhook-core`（与 CLI / wasm 同一份物理与控制），不走任何 IPC：
+//! 每帧推进 `speed * 50` 个物理步，然后刷新三个视口与示波器。
+//!
+//! 用法：
+//!   cargo run -p skyhook-desktop --release              # 开窗口
+//!   cargo run -p skyhook-desktop --release -- --selftest 120   # 无窗口自检（CI/无显示环境）
+
+use eframe::egui;
+use skyhook_core::control::HierarchicalController;
+use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+
+const DT: f64 = 0.01;
+const FRAME_STEPS: usize = 50;
+const CAPTURE_T: f64 = 209.4;
+const RELEASE_T: f64 = 452.0;
+const LONG_CAP_T: f64 = 25_000.0;
+const NODES: usize = 11;
+const SEGS: usize = 10;
+const HISTORY: usize = 240;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Short,
+    Long,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Short => "短跑 300 s",
+            Mode::Long => "长跑 25 ks",
+        }
+    }
+}
+
+/// 与 wasm / serve 一致的 56 个标量快照（本 crate 只需要渲染用的子集，但仍按同一份布局取数）。
+#[derive(Clone, Copy, Default)]
+struct Snap {
+    t: f64,
+    t_hub: f64,
+    t_nom: f64,
+    l0: f64,
+    l0_ref: f64,
+    a_alt: f64,
+    ecc: f64,
+    tip_speed: f64,
+    captured: bool,
+    released: bool,
+    payload: f64,
+    thrust: f64,
+    pos: [(f64, f64); NODES],
+    ten: [f64; SEGS],
+    tip_mass: f64,
+}
+
+struct Sim {
+    sk: Skyhook,
+    ctrl: HierarchicalController,
+    t: f64,
+    captured: bool,
+    released: bool,
+    payload: f64,
+    auto_capture: bool,
+    mode: Mode,
+}
+
+impl Sim {
+    fn new(mode: Mode) -> Self {
+        let cfg = SkyhookConfig::default();
+        let seg = cfg.total_len / cfg.n_segments as f64;
+        let sk = Skyhook::new(&cfg);
+        let (cm0, _, _, _) = sk.diagnostics();
+        let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg);
+        ctrl.enable_spinal = true;
+        ctrl.enable_cerebellum = true;
+        ctrl.enable_brain = true;
+        ctrl.t_nom = sk.t_nominal;
+        ctrl.l0_ref = sk.rest_len[0];
+        Self { sk, ctrl, t: 0.0, captured: false, released: false, payload: 0.0, auto_capture: true, mode }
+    }
+
+    fn step_once(&mut self) {
+        if self.auto_capture && !self.captured && self.t >= CAPTURE_T {
+            self.sk.capture_payload(2000.0, Vec2::new(-40.0, 30.0));
+            self.captured = true;
+            self.payload += 2000.0;
+        }
+        if self.mode == Mode::Long && !self.released && self.t >= RELEASE_T {
+            self.sk.release_payload(2000.0);
+            self.released = true;
+            self.payload = (self.payload - 2000.0).max(0.0);
+        }
+        if self.captured {
+            self.ctrl.update_spinal(&mut self.sk, DT);
+            self.ctrl.update_cerebellum(&mut self.sk, DT);
+        }
+        if self.ctrl.enable_brain {
+            self.ctrl.update_brain(&mut self.sk);
+        }
+        self.sk.step(DT);
+        self.t += DT;
+    }
+
+    fn snap(&self) -> Snap {
+        let (cm, cmv, _, _) = self.sk.diagnostics();
+        let r = cm.norm();
+        let a = 1.0 / (2.0 / r - cmv.dot(cmv) / MU);
+        let e = cm
+            .scale(cmv.dot(cmv) - MU / r)
+            .sub(cmv.scale(cm.dot(cmv)))
+            .scale(1.0 / MU)
+            .norm();
+        let hub = self.sk.rel_pos[0];
+        let mut pos = [(0.0, 0.0); NODES];
+        for i in 0..NODES {
+            let p = self.sk.rel_pos[i].sub(hub);
+            pos[i] = (p.x, p.y);
+        }
+        let mut ten = [0.0; SEGS];
+        ten.copy_from_slice(&self.sk.tensions[..SEGS]);
+        Snap {
+            t: self.t,
+            t_hub: self.sk.tensions[0],
+            t_nom: self.sk.t_nominal,
+            l0: self.sk.rest_len[0],
+            l0_ref: self.ctrl.l0_ref,
+            a_alt: (a - R_EARTH) / 1000.0,
+            ecc: e,
+            tip_speed: self.sk.vel[NODES - 1].norm(),
+            captured: self.captured,
+            released: self.released,
+            payload: self.payload,
+            thrust: self.sk.hub_thrust.norm(),
+            pos,
+            ten,
+            tip_mass: self.sk.mass[NODES - 1],
+        }
+    }
+
+    fn reset(&mut self) {
+        let mode = self.mode;
+        *self = Sim::new(mode);
+    }
+}
+
+struct App {
+    sim: Sim,
+    paused: bool,
+    speed: f64,
+    hist: Vec<(f64, f64, f64, f64)>, // t, T_hub(kN), L0(m), e
+    flash_t: f64,
+}
+
+impl App {
+    fn new(_cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
+        Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9 }
+    }
+
+    fn advance(&mut self, steps: usize) {
+        if self.sim.mode == Mode::Long && self.sim.t >= LONG_CAP_T {
+            return; // 长跑封顶，避免帧率被无限仿真拖垮
+        }
+        let before = (self.sim.captured, self.sim.released);
+        for _ in 0..steps {
+            self.sim.step_once();
+        }
+        let after = (self.sim.captured, self.sim.released);
+        if after.0 && !before.0 || after.1 && !before.1 {
+            self.flash_t = self.sim.t;
+        }
+        let s = self.sim.snap();
+        self.hist.push((s.t, s.t_hub / 1e3, s.l0, s.ecc));
+        if self.hist.len() > HISTORY {
+            self.hist.remove(0);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let snap = self.sim.snap();
+
+        ui.horizontal(|ui| {
+            if ui.button(if self.paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
+                self.paused = !self.paused;
+            }
+            ui.label("倍速");
+            for x in [1.0, 5.0, 20.0] {
+                ui.selectable_value(&mut self.speed, x, format!("{x:.0}×"));
+            }
+            if ui.button("立即捕获 2 t").clicked() {
+                self.sim.sk.capture_payload(2000.0, Vec2::new(-40.0, 30.0));
+                self.sim.captured = true;
+                self.sim.payload += 2000.0;
+                self.flash_t = self.sim.t;
+            }
+            if ui.button("抛载 2 t").clicked() {
+                self.sim.sk.release_payload(2000.0);
+                self.sim.released = true;
+                self.sim.payload = (self.sim.payload - 2000.0).max(0.0);
+                self.flash_t = self.sim.t;
+            }
+            if ui.button("抛载 5 t（看松弛）").clicked() {
+                self.sim.sk.release_payload(5000.0);
+                self.sim.released = true;
+                self.flash_t = self.sim.t;
+            }
+            ui.separator();
+            ui.checkbox(&mut self.sim.ctrl.enable_spinal, "脊髓");
+            ui.checkbox(&mut self.sim.ctrl.enable_cerebellum, "小脑");
+            ui.checkbox(&mut self.sim.ctrl.enable_brain, "大脑");
+            if ui.button("重置").clicked() {
+                self.sim.reset();
+                self.hist.clear();
+            }
+            ui.separator();
+            let mut mode = self.sim.mode;
+            for m in [Mode::Short, Mode::Long] {
+                ui.selectable_value(&mut mode, m, m.label());
+            }
+            if mode != self.sim.mode {
+                self.sim.mode = mode;
+                self.sim.reset();
+                self.hist.clear();
+            }
+        });
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!(
+                "t = {:8.2} s   T_hub = {:6.1} kN ({:.3} T_nom)   a = {:7.2} km   e = {:.5}   \
+                 载荷 {:4.0} kg   v_tip = {:6.1} m/s   L0 = {:.2} m (标称 {:.2})   末端 {:4.0} kg   F_hub = {:4.0} N   {}{}",
+                snap.t,
+                snap.t_hub / 1e3,
+                snap.t_hub / snap.t_nom,
+                snap.a_alt,
+                snap.ecc,
+                snap.payload,
+                snap.tip_speed,
+                snap.l0,
+                snap.l0_ref,
+                snap.tip_mass,
+                snap.thrust,
+                if snap.captured { "已捕获 " } else { "" },
+                if snap.released { "已抛载" } else { "" },
+            ))
+            .monospace(),
+        );
+        ui.add_space(4.0);
+
+        let h = ui.available_height();
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 16.0) / 3.0;
+            view(ui, "宏观轨道", w, h * 0.62, |ui, rect| self.draw_macro(ui, rect, &snap));
+            view(ui, "共转系绳（弯曲 ×50）", w, h * 0.62, |ui, rect| self.draw_tether(ui, rect, &snap));
+            view(ui, "末端 2 km（网格 100 m）", w, h * 0.62, |ui, rect| self.draw_scope(ui, rect, &snap));
+        });
+        ui.add_space(4.0);
+        view(ui, "示波器：T_hub / L0 / e", ui.available_width(), h * 0.30, |ui, rect| self.draw_charts(ui, rect));
+    }
+
+    // ------------------------------------------------------------ 三个视口
+
+    fn draw_macro(&self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
+        // 以主站为中心：地球半径 6371 km，轨道 6891 km，系绳 100 km
+        let hub_r = (R_EARTH + 520e3) as f32;
+        let scale = rect.height() * 0.42 / hub_r; // 地球占视口高度 42%
+        let c = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.55);
+        let earth_c = c + egui::vec2(0.0, hub_r * scale);
+        let earth_r = R_EARTH as f32 * scale;
+        p.circle_filled(earth_c, earth_r, egui::Color32::from_rgb(16, 67, 107));
+        p.circle_stroke(earth_c, earth_r, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 140, 200)));
+        // 轨道圈（虚线用短线段近似）
+        let orbit_r = hub_r * scale;
+        let mut a = 0.0f32;
+        while a < std::f32::consts::TAU {
+            let p1 = c + egui::vec2(orbit_r * a.cos(), orbit_r * a.sin());
+            let p2 = c + egui::vec2(orbit_r * (a + 0.03).cos(), orbit_r * (a + 0.03).sin());
+            p.line_segment([p1, p2], egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 110, 150)));
+            a += 0.06;
+        }
+        // 系绳（放大后仅几像素；用 2 px 画）
+        let hub = c + egui::vec2(orbit_r * 0.0, -orbit_r);
+        let tip = hub + egui::vec2(s.pos[NODES - 1].0 as f32 * scale, s.pos[NODES - 1].1 as f32 * scale);
+        p.line_segment([hub, tip], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(230, 200, 60)));
+        p.circle_filled(hub, 3.0, egui::Color32::from_rgb(255, 220, 90));
+        p.circle_filled(tip, 2.5, egui::Color32::from_rgb(90, 220, 140));
+        // 推力箭头（沿主站速度方向，这里近似切向）
+        if s.thrust > 1.0 {
+            let dir = egui::vec2(1.0, 0.0);
+            let len = 10.0 + 24.0 * (s.thrust / 500.0).min(1.0) as f32;
+            let arrow = egui::Shape::line(vec![hub, hub + dir * len], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)));
+            p.add(arrow);
+            p.text(hub + dir * (len + 4.0), egui::Align2::LEFT_CENTER, format!("F {:.0} N", s.thrust),
+                   egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
+        }
+        p.text(rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP,
+               format!("主站 {:.0} km · 质心 a {:.1} km · e {:.5}", (R_EARTH + 520e3 - R_EARTH) / 1e3, s.a_alt, s.ecc),
+               egui::FontId::monospace(11.0), egui::Color32::from_rgb(180, 200, 220));
+    }
+
+    fn draw_tether(&self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
+        // 弦对齐：把主站->末端旋转到水平
+        let (hx, hy) = s.pos[0];
+        let (tx, ty) = s.pos[NODES - 1];
+        let (dx, dy) = (tx - hx, ty - hy);
+        let ang = -dy.atan2(dx);
+        let (ca, sa) = (ang.cos() as f32, ang.sin() as f32);
+        let rot = |x: f64, y: f64| -> egui::Vec2 {
+            let (x, y) = ((x - hx) as f32, (y - hy) as f32);
+            egui::vec2(x * ca - y * sa, x * sa + y * ca)
+        };
+        let span = ((tx - hx).hypot(ty - hy)) as f32;
+        let scale = (rect.width() - 60.0) / span.max(1.0);
+        let base = rect.center();
+        let to_screen = |v: egui::Vec2| base + egui::vec2(v.x * scale, v.y * scale * 0.9);
+        // 弯曲放大：取节点相对弦线的法向偏移 ×50
+        let pts: Vec<egui::Pos2> = (0..NODES)
+            .map(|i| {
+                let r = rot(s.pos[i].0, s.pos[i].1);
+                let t = (r.x / span.max(1.0)).clamp(0.0, 1.0);
+                let chord = egui::vec2(t * span, 0.0);
+                let normal = r - chord;
+                to_screen(chord + normal * 50.0)
+            })
+            .collect();
+        for i in 0..SEGS {
+            let ratio = if s.t_nom > 0.0 { s.ten[i] / s.t_nom } else { 0.0 };
+            let color = if ratio < 0.2 {
+                egui::Color32::from_rgb(120, 120, 120)
+            } else if ratio > 1.3 {
+                egui::Color32::from_rgb(230, 80, 80)
+            } else {
+                egui::Color32::from_rgb(90, 210, 130)
+            };
+            p.line_segment([pts[i], pts[i + 1]], egui::Stroke::new(2.0_f32, color));
+            let mid = pts[i] + (pts[i + 1] - pts[i]) * 0.5;
+            p.text(mid + egui::vec2(0.0, -8.0), egui::Align2::CENTER_BOTTOM,
+                   format!("{:.0}", s.ten[i] / 1e3),
+                   egui::FontId::monospace(10.0), egui::Color32::from_rgb(190, 210, 230));
+        }
+        p.circle_filled(pts[0], 4.0, egui::Color32::from_rgb(255, 220, 90));
+        p.circle_filled(pts[NODES - 1], 4.0, egui::Color32::from_rgb(90, 220, 140));
+        let sag = 0.5 * (0.0f32);
+        p.text(rect.left_bottom() + egui::vec2(8.0, -6.0), egui::Align2::LEFT_BOTTOM,
+               format!("弯曲 ×50 · 逐段标注 kN{sag}"), egui::FontId::monospace(10.0),
+               egui::Color32::from_rgb(120, 140, 170));
+    }
+
+    fn draw_scope(&self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 2.0, egui::Color32::from_rgb(6, 10, 16));
+        // 2 km 视口，末端居中；网格 100 m
+        let scale = rect.width().min(rect.height()) / 2000.0;
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(22, 34, 52));
+        for k in -10..=10 {
+            let off = k as f32 * 100.0 * scale;
+            p.line_segment([egui::pos2(c.x - 1000.0 * scale, c.y + off), egui::pos2(c.x + 1000.0 * scale, c.y + off)], stroke);
+            p.line_segment([egui::pos2(c.x + off, c.y - 1000.0 * scale), egui::pos2(c.x + off, c.y + 1000.0 * scale)], stroke);
+        }
+        // 最后两段（相对末端）
+        let tip = s.pos[NODES - 1];
+        let to_screen = |x: f64, y: f64| -> egui::Pos2 {
+            c + egui::vec2(((x - tip.0) as f32) * scale, ((y - tip.1) as f32) * scale)
+        };
+        for i in (NODES - 2)..(NODES - 1) {
+            let a = to_screen(s.pos[i].0, s.pos[i].1);
+            let b = to_screen(s.pos[i + 1].0, s.pos[i + 1].1);
+            let seg = egui::Shape::line_segment([a, b], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 210, 130)));
+            p.add(seg);
+        }
+        p.circle_filled(c, 3.5, egui::Color32::from_rgb(120, 255, 170));
+        // 捕获/抛载闪光
+        let dt = s.t - self.flash_t;
+        if (0.0..6.0).contains(&dt) {
+            let a = (1.0 - dt / 6.0).clamp(0.0, 1.0);
+            let col = egui::Color32::from_rgba_unmultiplied(255, 200, 80, (160.0 * a as f32) as u8);
+            p.circle_stroke(c, 18.0 + 30.0 * (1.0 - a as f32), egui::Stroke::new(2.0_f32, col));
+        }
+        p.text(rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP,
+               format!("末端 2 km × 2 km · 网格 100 m · T_末段 {:.1} kN", s.ten[SEGS - 1] / 1e3),
+               egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 170, 200));
+    }
+
+    fn draw_charts(&self, ui: &egui::Ui, rect: egui::Rect) {
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
+        if self.hist.len() < 2 {
+            return;
+        }
+        let strips = 3usize;
+        let h = rect.height() / strips as f32;
+        let cols = [
+            (egui::Color32::from_rgb(255, 170, 60), 0usize),
+            (egui::Color32::from_rgb(90, 210, 130), 1),
+            (egui::Color32::from_rgb(120, 170, 255), 2),
+        ];
+        for (color, idx) in cols {
+            let top = rect.top() + idx as f32 * h;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for r in &self.hist {
+                let v = match idx {
+                    0 => r.1,
+                    1 => r.2,
+                    _ => r.3,
+                };
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if !(hi > lo) {
+                continue;
+            }
+            let n = self.hist.len();
+            let pts: Vec<egui::Pos2> = self
+                .hist
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let v = match idx {
+                        0 => r.1,
+                        1 => r.2,
+                        _ => r.3,
+                    };
+                    let x = rect.left() + 8.0 + (rect.width() - 16.0) * (i as f32 / (n - 1) as f32);
+                    let y = top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+                    egui::pos2(x, y)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
+            let name = ["T_hub (kN)", "L0 (m)", "e"][idx];
+            p.text(egui::pos2(rect.left() + 8.0, top + 4.0), egui::Align2::LEFT_TOP,
+                   format!("{name}  {:.3} .. {:.3}", lo, hi),
+                   egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 170, 200));
+        }
+    }
+}
+
+fn view(ui: &mut egui::Ui, title: &str, w: f32, h: f32, f: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(w);
+        ui.label(egui::RichText::new(title).small());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w - 10.0, h), egui::Sense::hover());
+        f(ui, rect);
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint(); // 连续动画
+        egui::TopBottomPanel::top("controls").show(ctx, |ui| {
+            ui.add_space(2.0);
+            self.ui(ui);
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let selftest = args.iter().position(|a| a == "--selftest");
+    if let Some(i) = selftest {
+        let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
+        let ctx = egui::Context::default();
+        let mut app = App::new_dummy();
+        for _ in 0..n {
+            app.advance((app.speed * FRAME_STEPS as f64) as usize);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::TopBottomPanel::top("controls").show(ctx, |ui| app.ui(ui));
+            });
+        }
+        let s = app.sim.snap();
+        println!(
+            "selftest: {} 帧, t = {:.1} s, T_hub = {:.1} kN, a = {:.2} km, e = {:.5}, 载荷 {:.0} kg, 捕获={} 抛载={}",
+            n, s.t, s.t_hub / 1e3, s.a_alt, s.ecc, s.payload, s.captured, s.released
+        );
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1320.0, 860.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Skyhook 2D", options, Box::new(|cc| Ok(Box::new(App::new(cc, Mode::Short)))))
+}
+
+impl App {
+    fn new_dummy() -> Self {
+        Self { sim: Sim::new(Mode::Short), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9 }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "skyhook-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Native desktop viewer for skyhook-core (eframe/egui)."
+# 注意：eframe 会拉进几百个依赖。它挂在主 workspace 的 members 里（这样
+# `cargo run -p skyhook-desktop` 才成立，见 RFC-0001 Phase 4），但不在
+# default-members 中——根目录裸跑 `cargo run` 仍然是零依赖的 CLI。
+
+[dependencies]
+skyhook-core = { path = "../skyhook-core" }
+eframe = "0.29"

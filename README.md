@@ -35,19 +35,17 @@ python3 scripts/check_long.py          # 15 acceptance checks on the long run
 python3 scripts/check_rendezvous.py    # RFC-0001 2.3: nine-point sweep + no side effects
 ```
 
-### Native dev server (real process, SSE)
+### Desktop app (native, no browser)
 
 ```bash
-cargo run --release -p skyhook-serve -- --port 8099
-# open http://127.0.0.1:8099/index.html?src=native&mode=short&speed=20
-#      http://127.0.0.1:8099/index.html?src=native&mode=long&speed=20
+cargo run -p skyhook-desktop --release            # 1280x860 window
+cargo run -p skyhook-desktop --release -- --selftest 60   # headless smoke test
 ```
 
-`skyhook-serve` is std-only: it serves `web/`, streams the same 56-f64 snapshot over SSE
-(hex-encoded) at 60 Hz, and takes JSON control commands (`capture`, `release`, `layers`,
-`speed`, `pause`, `resume`, `reset`). Each stream owns its own simulation, so the page can
-run the 25 ks campaign live without any wasm. Numbers match the CLI exactly
-(`mode=long`: a_alt 519.9 km, e 0.00113 at t=25 ks).
+eframe/egui window with the same three viewports (macro orbit / chord-aligned tether with
+50x bending / 2 km end-game scope), live charts, and the control bar. It drives
+`skyhook-core` directly — no wasm, no IPC. This is the day-to-day build; the browser page is
+the shareable one.
 
 ### Browser demo (wasm, no JS dependencies)
 
@@ -94,10 +92,9 @@ viewports that solve the five-orders-of-magnitude scale problem:
 * **charts** — rolling `T_hub`, `L0` and eccentricity strips;
 * controls for speed (1x/5x/20x), capture now, release 2 t / 5 t and the three control layers.
 
-The same page has two data sources: `?src=native` streams from `skyhook-serve`, otherwise it
-loads the wasm module (dev: `fetch`, release: inlined base64). `scripts/bundle_single_html.py`
-inlines the wasm as base64 into one 104 KB HTML that runs from `file://` with zero network
-requests. The headless harness (`web/verify_headless.py`) drives real
+The page loads the wasm module (dev: `fetch`, release: inlined base64).
+`scripts/bundle_single_html.py` inlines it as base64 into one 104 KB HTML that runs from
+`file://` with zero network requests. The headless harness (`web/verify_headless.py`) drives real
 Firefox, posts the HUD text and canvas PNGs back, and fails on any console error.
 
 ## Design notes worth knowing
