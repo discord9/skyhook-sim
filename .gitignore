@@ -1,8 +1,8 @@
-# build artifacts / generated telemetry / scratch harness
-skyhook_sim_handover/target/
+# build artifacts / generated telemetry / scratch
+target/
 *.csv
 skyhook_comparison*.png
+rendezvous.png
 probe/
 .e-agent/
-rendezvous.png
 .fixer_task/

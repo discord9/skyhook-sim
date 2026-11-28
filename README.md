@@ -9,21 +9,21 @@ Everything runs in **fractions of a second** and needs nothing beyond `cargo` an
 `python3` (the plotting scripts use Pillow only, never matplotlib).
 
 ```text
-skyhook_sim_handover/
-├── src/physics.rs     # bead-spring engine, equilibrium initialisation, capture / release
-├── src/control.rs     # spinal valve, cerebellar re-trim, brain orbit control, phase controller
-├── src/main.rs        # three scenarios + telemetry
-└── scripts/           # plotting and acceptance checks
+crates/skyhook-core/   # zero-dependency library
+├── physics.rs         # bead-spring engine, equilibrium initialisation, capture / release
+├── control.rs         # spinal valve, cerebellar re-trim, brain orbit control, phase controller
+└── rendezvous.rs      # nominal pre-scan, ballistic payload, online shooting solver
+crates/skyhook-cli/    # scenario driver: short / --long / --rendezvous, CSV telemetry
+scripts/               # plotting and acceptance checks
+docs/                  # HANDOVER.md (formulas, acceptance tables), rfcs/
 ```
 
 ## Quick start
 
 ```bash
-cd skyhook_sim_handover
-
 cargo run --release                 # 300 s: capture shock, spinal vs full stack
 cargo run --release -- --long       # 25 000 s: capture + tip-up release + circularisation
-cargo run --release -- --rendezvous # ballistic payload, phase alignment, capture
+cargo run --release -- --rendezvous # ballistic payload, nine-point phase sweep
 
 python3 scripts/plot_png.py            # skyhook_comparison.png
 python3 scripts/plot_png.py long       # skyhook_comparison_long.png
@@ -83,4 +83,5 @@ evaluations each.
 * A 2 t release does not produce slack; 4–5 t does (verified separately, not shipped).
 * No license file yet.
 
-Full details, formulas and acceptance tables: [`skyhook_sim_handover/HANDOVER.md`](skyhook_sim_handover/HANDOVER.md).
+Full details, formulas and acceptance tables: [`docs/HANDOVER.md`](docs/HANDOVER.md).
+Design proposal for the next phases (workspace/wasm, full-range rendezvous): [`docs/rfcs/RFC-0001.md`](docs/rfcs/RFC-0001.md).

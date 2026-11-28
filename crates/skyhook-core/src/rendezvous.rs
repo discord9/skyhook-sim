@@ -9,37 +9,37 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-pub(crate) const RDV_DT: f64 = 0.01;
+pub const RDV_DT: f64 = 0.01;
 /// 交会时刻的搜索中心：tip-down 穿越里离 8000 s 最近的那一次（实测 7949.8 s）
-pub(crate) const RDV_TARGET_T: f64 = 8000.0;
+pub const RDV_TARGET_T: f64 = 8000.0;
 /// 头条算例的初始相位误差（deg）：正数 = 系绳落后于计划相位（整条系绳绕质心刚性转 -offset）。
 /// 九点扫描表的每一行也各自在线求解 A（见 RDV_SWEEP_DEG），不再手调。
-pub(crate) const RDV_PHASE_ERR_DEG: f64 = 20.0;
+pub const RDV_PHASE_ERR_DEG: f64 = 20.0;
 /// 载荷弹道起点高度（m）：从交会态沿二体轨道倒推到这个高度作为起跳点
-pub(crate) const RDV_CATCH_ALT: f64 = 100_000.0;
+pub const RDV_CATCH_ALT: f64 = 100_000.0;
 /// 载荷质量（t）
-pub(crate) const RDV_PAYLOAD_MASS: f64 = 2_000.0;
+pub const RDV_PAYLOAD_MASS: f64 = 2_000.0;
 // 前馈三角形计划的收绳幅度 A (m) 已不再手调：之前定标到 60.5 m（只对 20 deg 成立），
 // 现在由 `solve_plan` 用割线法在线求解（±1 m 的 A 对应 ~100 m 的沿迹向脱靶，
 // 所以 20 deg 之外偏差越大、A 的最优值越偏，手调值不能复用）。
 // 注意 A 的符号：A > 0 = 先收绳（三角形"收-放"，把相位往前推），A < 0 = 先放绳
 // （"放-收"，让相位往后等）。负偏角（系绳超前计划）必须走 A < 0 才追得回来。
 /// 收绳段占交会窗口 [0, t_c] 的比例
-pub(crate) const RDV_PLAN_SHORT_FRAC: f64 = 0.55;
+pub const RDV_PLAN_SHORT_FRAC: f64 = 0.55;
 /// 相位误差比例增益 (m/s per rad)。0.15 的起步值单独就会追过头（A=0 时末端反而跑到
 /// 计划相位前方 ~2.5 deg），降到 0.08 后比例项承担约 1/3 的追赶量。
-pub(crate) const RDV_KP: f64 = 0.08;
+pub const RDV_KP: f64 = 0.08;
 /// 绞盘速率限幅 (m/s)：RFC-0001 §2.3 把 0.1 m/s 定为验收上限，这里直接当能力上限用，
 /// 于是"峰值绞盘速率 <= 0.1 m/s"由限幅本身保证（正偏角的实测峰值只有 0.06~0.08 m/s，
 /// 只有负偏角的大幅度放线会顶到这条线）。
-pub(crate) const RDV_MAX_RATE: f64 = 0.18;
+pub const RDV_MAX_RATE: f64 = 0.18;
 /// 相对 l0_ref 的行程限幅 (m)
-pub(crate) const RDV_TRIM_LIMIT: f64 = 600.0;
+pub const RDV_TRIM_LIMIT: f64 = 600.0;
 /// 归位在 t_c 前多少秒完成 (s)：最后这段绞盘只留相位反馈，捕获前给系统一个平静段
-pub(crate) const RDV_RESTORE_MARGIN: f64 = 300.0;
+pub const RDV_RESTORE_MARGIN: f64 = 300.0;
 /// 捕获框：末端钩子的硬件容差
-pub(crate) const RDV_TOL_MISS: f64 = 200.0;
-pub(crate) const RDV_TOL_DV: f64 = 5.0;
+pub const RDV_TOL_MISS: f64 = 200.0;
+pub const RDV_TOL_DV: f64 = 5.0;
 
 // --------------------------------------------------------------------------------------------
 // 求解器目标量：带符号的**沿迹向脱靶**（RFC-0001 §2.2 允许的两个候选之一）
@@ -62,26 +62,26 @@ pub(crate) const RDV_TOL_DV: f64 = 5.0;
 // 于是目标函数取 f(A) = (r_tip - r_payload) · v_tip/|v_tip|（m，有符号），求 f = 0。
 /// 收敛判据：|沿迹向脱靶| < 15 m。径向残差 ~14~26 m，于是总脱靶 < ~35 m（< 50 m 验收线）。
 /// 折成 A 的分辨率约 0.15 m。
-pub(crate) const RDV_ALONG_TOL: f64 = 15.0;
+pub const RDV_ALONG_TOL: f64 = 15.0;
 /// 初值斜率 d(沿迹向脱靶)/dA (m per m)：从上面两段扫描得到 -97 m/m（20 deg 与 30 deg
 /// 都是这个量级），只用来把 A=0 的试探点线性外推到零点附近，后面全部由割线自校正。
-pub(crate) const RDV_ALONG_GAIN: f64 = -97.0;
+pub const RDV_ALONG_GAIN: f64 = -97.0;
 /// A 的可行区间 (m)：受绞盘行程（±400 m）与速率限幅（0.1 m/s × 0.55 t_c = 437 m）约束。
 /// 正负对称：A < 0 = 先放绳，负偏角必须用到它。
-pub(crate) const RDV_A_LIM: f64 = 800.0;
+pub const RDV_A_LIM: f64 = 800.0;
 /// RFC-0001 §2.3 的脱靶验收线 (m)
-pub(crate) const RDV_RFC_MISS: f64 = 50.0;
+pub const RDV_RFC_MISS: f64 = 50.0;
 /// RFC-0001 §2.3 的九点扫描偏角 (deg)：正 = 系绳落后计划相位，负 = 系绳超前
-pub(crate) const RDV_SWEEP_DEG: [f64; 9] = [-30.0, -20.0, -15.0, 15.0, 18.0, 20.0, 22.0, 25.0, 30.0];
+pub const RDV_SWEEP_DEG: [f64; 9] = [-30.0, -20.0, -15.0, 15.0, 18.0, 20.0, 22.0, 25.0, 30.0];
 
 /// 自由飞行载荷：纯二体场下的 kick-drift-kick（与 physics.rs 同一种辛格式）。
 ///
 /// 速度 Verlet 对 ±dt 严格时间可逆：用**整数步数**倒推到起跳点、再整数步数正推回交会点，
 /// 可以逐位复现交会状态；只要步数差一步，末端位置就差 omega*80km*0.01 = 12 m 量级，
 /// 实测踩过一次 64 m 的坑。
-pub(crate) struct Payload {
-    pub(crate) pos: Vec2,
-    pub(crate) vel: Vec2,
+pub struct Payload {
+    pub pos: Vec2,
+    pub vel: Vec2,
 }
 
 impl Payload {
@@ -99,19 +99,19 @@ impl Payload {
 }
 
 /// 一次预扫描得到的交会方案（OFF / ON 两遍共用，保证两遍用同一个交会点）
-pub(crate) struct RendezvousPlan {
-    pub(crate) step_c: usize,      // 交会所在的整数步
-    pub(crate) t_c: f64,           // 交会时刻
-    pub(crate) theta_c: f64,       // 交会时刻末端方向（惯性系，去卷绕后的连续角）
-    pub(crate) omega: f64,         // 标称旋转角速度 (rad/s)，由预扫描平均得到
-    pub(crate) tip_pos: Vec2,      // 交会点位置
-    pub(crate) tip_vel: Vec2,      // 交会点速度（= 末端速度）
-    pub(crate) launch: Payload,    // 起跳状态（倒推来的）
-    pub(crate) launch_steps: usize,// 起跳到交会的整数步数
+pub struct RendezvousPlan {
+    pub step_c: usize,      // 交会所在的整数步
+    pub t_c: f64,           // 交会时刻
+    pub theta_c: f64,       // 交会时刻末端方向（惯性系，去卷绕后的连续角）
+    pub omega: f64,         // 标称旋转角速度 (rad/s)，由预扫描平均得到
+    pub tip_pos: Vec2,      // 交会点位置
+    pub tip_vel: Vec2,      // 交会点速度（= 末端速度）
+    pub launch: Payload,    // 起跳状态（倒推来的）
+    pub launch_steps: usize,// 起跳到交会的整数步数
 }
 
 /// 归一到 (-pi, pi]
-pub(crate) fn wrap_pi(mut a: f64) -> f64 {
+pub fn wrap_pi(mut a: f64) -> f64 {
     while a <= -PI {
         a += 2.0 * PI;
     }
@@ -122,7 +122,7 @@ pub(crate) fn wrap_pi(mut a: f64) -> f64 {
 }
 
 /// 末端方向角：主站 -> 末端的单位向量（惯性系），是锯齿波，用前一步做去卷绕
-pub(crate) fn tether_angle(sim: &Skyhook) -> f64 {
+pub fn tether_angle(sim: &Skyhook) -> f64 {
     let tip = sim.rel_pos.len() - 1;
     let d = sim.rel_pos[tip].sub(sim.rel_pos[0]);
     d.y.atan2(d.x)
@@ -132,7 +132,7 @@ pub(crate) fn tether_angle(sim: &Skyhook) -> f64 {
 ///
 /// 坑：`rel_pos` 是相对节点 0 的坐标，直接就地旋转会把主站也转走；必须先把所有节点转回
 /// 绝对坐标、绕质心转、再减新的 origin（= 旋转后的节点 0），最后重算一次加速度。
-pub(crate) fn rotate_about_cm(sim: &mut Skyhook, angle: f64) {
+pub fn rotate_about_cm(sim: &mut Skyhook, angle: f64) {
     let n = sim.rel_pos.len();
     let (cm_pos, cm_vel, _, _) = sim.diagnostics();
     let (c, s) = (angle.cos(), angle.sin());
@@ -157,7 +157,7 @@ pub(crate) fn rotate_about_cm(sim: &mut Skyhook, angle: f64) {
 ///
 /// 交会点直接取**整数采样步**上的末端状态（而不是插值），于是 OFF 模式下 miss 的定义是
 /// 「偏离标称末端状态多少」，不再有插值分辨率误差。
-pub(crate) fn rendezvous_plan() -> RendezvousPlan {
+pub fn rendezvous_plan() -> RendezvousPlan {
     let cfg = SkyhookConfig::default();
     let dt = RDV_DT;
     let mut sim = Skyhook::new(&cfg);
@@ -225,29 +225,29 @@ pub(crate) fn rendezvous_plan() -> RendezvousPlan {
 }
 
 /// 一遍交会仿真的结果
-pub(crate) struct RendezvousOutcome {
-    pub(crate) miss: f64,
-    pub(crate) dv: f64,
-    pub(crate) captured: bool,
-    pub(crate) l0_end: f64,
-    pub(crate) l0_min: f64,
-    pub(crate) l0_max: f64,
-    pub(crate) max_winch_rate: f64,
-    pub(crate) phase_err_end_deg: f64,
+pub struct RendezvousOutcome {
+    pub miss: f64,
+    pub dv: f64,
+    pub captured: bool,
+    pub l0_end: f64,
+    pub l0_min: f64,
+    pub l0_max: f64,
+    pub max_winch_rate: f64,
+    pub phase_err_end_deg: f64,
     /// 脱靶矢量 r_tip - r_payload 在末端速度方向（沿迹向）上的有符号投影 (m)。
     /// 正 = 末端比载荷更靠前。这是求解器的目标量（RFC-0001 §2.2 要求带符号）。
-    pub(crate) miss_along: f64,
+    pub miss_along: f64,
     /// 同一矢量在径向（沿迹向逆时针 90 deg）上的有符号投影 (m)
-    pub(crate) miss_radial: f64,
+    pub miss_radial: f64,
     /// 全程松弛累计时长 (s)
-    pub(crate) slack_s: f64,
+    pub slack_s: f64,
 }
 
 /// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 `offset_deg` 落后）。
 /// `offset_deg` = 初始旋转相位落后量（正数，内部按 -offset 绕质心刚性旋转），
 /// `plan_a` = 前馈三角形计划的收绳幅度 A (m)，`csv = Some(path)` 时才写遥测——
 /// 求解器的试探点传 None：静默（不打印过程）且不落盘。
-pub(crate) fn run_rendezvous(
+pub fn run_rendezvous(
     plan: &RendezvousPlan,
     phase_control: bool,
     csv: Option<&str>,
@@ -463,7 +463,7 @@ pub(crate) fn run_rendezvous(
 
 /// 求解器的试探点：跑一遍相位控制 ON 的交会（不写遥测、不打印过程），
 /// 返回目标量 f = 沿迹向脱靶 (m，有符号)。
-pub(crate) fn probe_along(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -> f64 {
+pub fn probe_along(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -> f64 {
     run_rendezvous(plan, true, None, offset_deg, plan_a).miss_along
 }
 
@@ -481,7 +481,7 @@ pub(crate) fn probe_along(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -
 ///   已经探过的更好点丢掉；
 /// - 割线算出的新点一律**先评估**再判收敛，不再"步长太小就丢掉新点"；
 /// - A 的夹取区间对称（旧代码 clamp(0, 380) 把负偏角钉死在 0，相位永远回不来）。
-pub(crate) fn solve_plan(plan: &RendezvousPlan, offset_deg: f64) -> (f64, usize) {
+pub fn solve_plan(plan: &RendezvousPlan, offset_deg: f64) -> (f64, usize) {
     let mut evals = 0usize;
     // 试探点 1：A = 0
     let mut a0 = 0.0;

@@ -1,8 +1,0 @@
-[package]
-name = "skyhook-sim"
-version = "0.1.0"
-edition = "2021"
-description = "2D Lumped-Mass Bead-Spring Rotating Skyhook Simulation & Hierarchical Control"
-
-[dependencies]
-# Zero external dependencies for the core physics & control engine

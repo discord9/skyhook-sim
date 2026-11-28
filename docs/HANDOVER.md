@@ -5,14 +5,18 @@
 
 ### 目录结构
 ```text
-skyhook_sim_handover/
-├── Cargo.toml                 # Rust 项目配置（零外部依赖）
-├── HANDOVER.md                # 本交接文档
-├── src/
-│   ├── main.rs                # 实验入口与 CSV 遥测导出
-│   ├── physics.rs             # 2D 珠簧物理引擎（浮动原点 + Velocity Verlet + 单边张力 + 平衡态初始化）
-│   └── control.rs             # 分层控制器（脊髓无源阻尼 + 大脑轨道维持）
+skyhook-sim/
+├── Cargo.toml                 # workspace 根（零外部依赖）
+├── crates/
+│   ├── skyhook-core/          # 纯库：physics / control / rendezvous
+│   └── skyhook-cli/           # 实验入口与 CSV 遥测导出（bin 名 skyhook-sim）
+├── docs/
+│   ├── HANDOVER.md            # 本交接文档
+│   └── rfcs/RFC-0001.md       # 全区间交会 + workspace/wasm 方案
 └── scripts/
+    ├── check_short.py         # 短跑验收（22 条）
+    ├── check_long.py          # 长跑验收（15 条）
+    ├── check_rendezvous.py    # 九点交会扫描验收（RFC-0001 §2.3）
     ├── plot_png.py            # 短跑/长跑遥测对比图（仅 stdlib + Pillow）
     ├── plot_rendezvous.py     # 交会模式三相图（相位误差/缆长/脱靶量）
     └── plot_telemetry.py      # matplotlib 版本（需要 pandas/matplotlib）
@@ -91,8 +95,7 @@ skyhook_sim_handover/
 
 ### 运行仿真
 ```bash
-cd skyhook_sim_handover
-cargo run --release            # 短跑 300 s，约 1 s
+cargo run --release            # 短跑 300 s，约 1 s（workspace 根目录直接可跑）
 cargo run --release -- --long       # 长跑 25000 s（约 4.4 圈），约 0.4 s，遥测每 10 s 一行
 cargo run --release -- --rendezvous # 交会战役：相位控制 OFF/ON 两组，约 0.25 s
 ```

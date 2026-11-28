@@ -1,0 +1,7 @@
+[package]
+name = "skyhook-core"
+version = "0.1.0"
+edition = "2021"
+description = "2D rotating skyhook: bead-spring tether, hierarchical control, rendezvous campaign. Zero dependencies."
+
+[dependencies]

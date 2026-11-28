@@ -1,10 +1,6 @@
-mod control;
-mod physics;
-mod rendezvous;
-
-use control::HierarchicalController;
-use physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
-use rendezvous::*;
+use skyhook_core::control::HierarchicalController;
+use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use skyhook_core::rendezvous::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 

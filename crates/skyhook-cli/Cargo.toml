@@ -1,0 +1,12 @@
+[package]
+name = "skyhook-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Scenario driver for skyhook-core: short run, --long, --rendezvous, CSV telemetry."
+
+[[bin]]
+name = "skyhook-sim"
+path = "src/main.rs"
+
+[dependencies]
+skyhook-core = { path = "../skyhook-core" }
