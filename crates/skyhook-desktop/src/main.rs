@@ -326,8 +326,10 @@ impl App {
         // 以主站为中心：地球半径 6371 km，轨道 6891 km，系绳 100 km
         let hub_r = (R_EARTH + 520e3) as f32;
         let scale = rect.height() * 0.42 / hub_r; // 地球占视口高度 42%
-        let c = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.55);
-        let earth_c = c + egui::vec2(0.0, hub_r * scale);
+        // c 是轨道圆心 = 地心；主站在 c 正上方一个轨道半径处。之前把地心错放到
+        // c 下方一个半径，等于把地球整体往下挪了一个地球半径（看起来"轨道圈偏上"）。
+        let c = rect.center();
+        let earth_c = c;
         let earth_r = R_EARTH as f32 * scale;
         p.circle_filled(earth_c, earth_r, egui::Color32::from_rgb(16, 67, 107));
         p.circle_stroke(earth_c, earth_r, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 140, 200)));
@@ -340,19 +342,29 @@ impl App {
             p.line_segment([p1, p2], egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 110, 150)));
             a += 0.06;
         }
-        // 系绳（放大后仅几像素；用 2 px 画）
-        let hub = c + egui::vec2(orbit_r * 0.0, -orbit_r);
-        let tip = hub + egui::vec2(s.pos[NODES - 1].0 as f32 * scale, s.pos[NODES - 1].1 as f32 * scale);
+        // 系绳真实长度只有 100 km ≈ 6 px（轨道半径的 1.4%）：按真实比例画，
+        // 但给一个最小可见长度，并在旁边标注，避免看成"没有系绳"。
+        let hub = c + egui::vec2(0.0, -orbit_r);
+        let tip_real = hub + egui::vec2(s.pos[NODES - 1].0 as f32 * scale, s.pos[NODES - 1].1 as f32 * scale);
+        let dir = (tip_real - hub).normalized();
+        let len_min = 14.0;
+        let tip = hub + dir * (tip_real - hub).length().max(len_min);
         p.line_segment([hub, tip], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(230, 200, 60)));
+        p.text(tip + egui::vec2(6.0, -3.0), egui::Align2::LEFT_BOTTOM, "系绳 100 km",
+               egui::FontId::proportional(10.0), egui::Color32::from_rgb(200, 190, 120));
         p.circle_filled(hub, 3.0, egui::Color32::from_rgb(255, 220, 90));
         p.circle_filled(tip, 2.5, egui::Color32::from_rgb(90, 220, 140));
         // 推力箭头（沿主站速度方向，这里近似切向）
         if s.thrust > 1.0 {
-            let dir = egui::vec2(1.0, 0.0);
-            let len = 10.0 + 24.0 * (s.thrust / 500.0).min(1.0) as f32;
-            let arrow = egui::Shape::line(vec![hub, hub + dir * len], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)));
-            p.add(arrow);
-            p.text(hub + dir * (len + 4.0), egui::Align2::LEFT_CENTER, format!("F {:.0} N", s.thrust),
+            // 推力箭头沿切向（水平），从主站往右画；标签放箭头右边，避开上方的系绳标注
+            let len = 14.0 + 26.0 * (s.thrust / 500.0).min(1.0) as f32;
+            let start = hub + egui::vec2(2.0, 0.0);
+            p.add(egui::Shape::line(
+                vec![start, start + egui::vec2(len, 0.0)],
+                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)),
+            ));
+            p.text(start + egui::vec2(len + 5.0, 0.0), egui::Align2::LEFT_CENTER,
+                   format!("F {:.0} N", s.thrust),
                    egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
         }
         p.text(rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP,
