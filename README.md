@@ -1,0 +1,85 @@
+# Rotating Skyhook — 2D dynamics, hierarchical control and rendezvous
+
+A zero-dependency Rust simulation of a 100 km rotating skyhook tether in low Earth orbit
+(11 lumped masses, 10 unilateral spring/damper segments, velocity-Verlet + floating origin),
+plus a four-layer control stack and three experiment scenarios. It grew out of a small
+hand-over package; the physics engine stayed, the test rig around it was rebuilt.
+
+Everything runs in **fractions of a second** and needs nothing beyond `cargo` and
+`python3` (the plotting scripts use Pillow only, never matplotlib).
+
+```text
+skyhook_sim_handover/
+├── src/physics.rs     # bead-spring engine, equilibrium initialisation, capture / release
+├── src/control.rs     # spinal valve, cerebellar re-trim, brain orbit control, phase controller
+├── src/main.rs        # three scenarios + telemetry
+└── scripts/           # plotting and acceptance checks
+```
+
+## Quick start
+
+```bash
+cd skyhook_sim_handover
+
+cargo run --release                 # 300 s: capture shock, spinal vs full stack
+cargo run --release -- --long       # 25 000 s: capture + tip-up release + circularisation
+cargo run --release -- --rendezvous # ballistic payload, phase alignment, capture
+
+python3 scripts/plot_png.py            # skyhook_comparison.png
+python3 scripts/plot_png.py long       # skyhook_comparison_long.png
+python3 scripts/plot_rendezvous.py     # rendezvous.png
+
+python3 scripts/check_short.py         # 22 acceptance checks on the short run
+python3 scripts/check_long.py          # 15 acceptance checks on the long run
+```
+
+## What each scenario shows
+
+**Short run (300 s).** The tether starts in the gravity+centrifugal equilibrium
+(hub 227.4 kN, tip 91.0 kN, pre-stretched) and stays flat — no start-up transient. At
+t = 209.4 s (tether tip pointing at Earth) a 2 t payload is captured with a 50 m/s
+velocity error: hub tension spikes to 357.9 kN, the passive winch damps it back to
+~240 kN within a minute, and a conventional baseline keeps ringing.
+
+**Long run (25 000 s, ~4.4 orbits).** Capture at 209.4 s, tip-up release at 452 s, then
+the slow layers do their work: the brain recovers the semi-major axis from 405 km back to
+519.9 km and damps the eccentricity from 0.0162 to 0.0011 (altitude swing 196 km → 9.8 km),
+the cerebellum returns the cable to its nominal length. One capture+release costs ~95 m/s;
+at the 500 N thruster level that alone is 14 ks of full thrust, which is exactly why the
+run has to be that long.
+
+**Rendezvous.** A ballistic payload is launched from 100 km 515 s before the tip-down
+crossing at 7949.8 s. With the tether 20° out of phase the tip misses by 18.3 km; the
+cerebellum's phase mode trims the cable (fed by an online secant solver for the trim
+amplitude) and catches it: **84.9 m miss, 1.25 m/s closing speed**. The 15°/20°/25°/30°
+sweep captures every case.
+
+## Design notes worth knowing
+
+* **Equilibrium initialisation.** `Skyhook::new` integrates the tension profile from the
+  discrete force balance (`T_i = T_{i-1} + m_i(g_i - g_cm - w^2(s_i - a))`) and sets
+  `rest_len_i = seg - T_i/k`. Skipping this excites a full-amplitude axial breathing mode
+  (0 ↔ 455 kN, 13 s period) that buries the capture shock completely.
+* **The spinal winch is passive and preloaded.** It only pays cable out above
+  `1.08 * t_nom`, so injected power `P = -T * dl0/dt <= 0` always. Without the preload the
+  ~14 kN permanent over-tension after a capture ratchets the cable out forever (1.5 km in
+  2 h) and no slow re-trim can ever win.
+* **The cerebellum is quiet-gated.** It reels the paid-out cable back at <= 0.08 m/s only
+  while the 10 s low-passed tension ripple is below 10 % of nominal, so it never pumps
+  energy back during a shock wave.
+* **The brain needs both terms.** A pure semi-major-axis law cannot circularise: prograde
+  thrust helps at apogee and hurts at perigee. The eccentricity-vector term
+  `-k_e (e . r_hat)` is what flattens the orbit, and `k_a` has to stay soft or the clamped
+  square-wave thrust starves that term of authority.
+* **Rendezvous accuracy.** The phase is driven to < 0.01°, but 40–160 m of miss remains
+  from the elastic transient of the cable-return leg. Terminal guidance on the payload is
+  the honest next step; the repository does not pretend otherwise.
+
+## Known limitations
+
+* 2D only (in-plane); no out-of-plane libration, no skip-rope mode, no J2, no aerodynamics.
+* The capture box is 200 m / 5 m/s — coarse for a real grapple.
+* A 2 t release does not produce slack; 4–5 t does (verified separately, not shipped).
+* No license file yet.
+
+Full details, formulas and acceptance tables: [`skyhook_sim_handover/HANDOVER.md`](skyhook_sim_handover/HANDOVER.md).
