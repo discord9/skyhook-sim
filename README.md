@@ -33,6 +33,11 @@ python3 scripts/plot_rendezvous.py     # rendezvous.png
 python3 scripts/check_short.py         # 22 acceptance checks on the short run
 python3 scripts/check_long.py          # 15 acceptance checks on the long run
 python3 scripts/check_rendezvous.py    # RFC-0001 2.3: nine-point sweep + no side effects
+python3 scripts/check_out_of_plane.py  # RFC-0002 Phase B: flex mode, scaling law, plane tilt
+python3 scripts/check_lorentz.py       # RFC-0002 Phase C: energy identity of the Lorentz work
+
+./target/release/skyhook-sim --out-of-plane          # RFC-0002 Phase B
+./target/release/skyhook-sim --lorentz               # RFC-0002 Phase C
 ```
 
 ### Desktop app (native, no browser)
@@ -124,9 +129,37 @@ Firefox, posts the HUD text and canvas PNGs back, and fails on any console error
   from the elastic transient of the cable-return leg. Terminal guidance on the payload is
   the honest next step; the repository does not pretend otherwise.
 
+## Out-of-plane (RFC-0002 Phase A/B)
+
+The core is `Vec3`: planar scenes keep `z` bitwise zero and are unchanged, but the third
+dimension is genuinely coupled. `--out-of-plane` kicks the tip 1 m/s along the orbit normal
+(zero net momentum, CM drift measured at 0) and reports two distinct things:
+
+* the **flex** mode (the residual after subtracting the chord) at **88.98 s**, versus the
+  tether's rotation period 418.88 s — non-degenerate, so it is a real elastic mode, not a
+  projection of the spin;
+* doubling ω gives 44.41 s, i.e. period exponent **−log2(T₂ω/T_ω) = −1.0026**. A taut tether's
+  restoring force is its tension (`T ∝ ω²`), so 1.0 is the tension-restored answer; 0 would be
+  gravity-driven "fake 3D" and −2 centrifugal. The equilibrium hub tension going 223.7 → 898.8 kN
+  under the same doubling confirms `T ∝ ω²`.
+
+`β = asin(ê·ẑ)` is **not** a tilt: for a rigid tilt θ it equals `θ·sin(ωt)`, which is why the
+off run reports `T_β = 418.95 s` — exactly `2π/ω`. The real tilt is `acos(h_z/|h|)`, reported as
+`plane_tilt` (7.3e-6°, matching the 1.3e-7 rad the kick imprints because the two ends sit at
+different radii).
+
+**Negative result, kept on purpose.** A hub/tip normal force couple cannot damp this. Twelve
+parameter sets diverge; the tilt envelope goes 9.9° → 67.5° within one rotation, while a 500 N
+couple's free drift is 1.8°/rotation — resonant pumping, not a gain problem. The couple's axis
+rotates with the tether at ω and the tilt has no restoring stiffness at ω/n ≈ 13, so any DC
+component pumps it; the flex mode is non-degenerate but the same couple has opposite
+generalized-force signs on the two modes. Real damping needs two independent actuators or an
+inertial one. Reproduce with `--oop-control` (opt-in; the default run is clean).
+
 ## Known limitations
 
-* 2D only (in-plane); no out-of-plane libration, no skip-rope mode, no J2, no aerodynamics.
+* Planar scenes only in the desktop/web views; the out-of-plane mode is CLI-only for now.
+* No skip-rope mode, no J2, no aerodynamics.
 * The capture box is 200 m / 5 m/s — coarse for a real grapple.
 * A 2 t release does not produce slack; 4–5 t does (verified separately, not shipped).
 * No license file yet.
