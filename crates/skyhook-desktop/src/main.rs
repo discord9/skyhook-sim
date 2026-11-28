@@ -491,6 +491,10 @@ struct App {
     last_screen: egui::Vec2,
     /// 三视口占的那块矩形（点）：示波器窗口默认平铺在它下面的空档里
     view_area: egui::Rect,
+    /// 底部面板要占的高度（点）：三视口按它让位
+    reserved_bottom: f32,
+    /// 每块面板当前的位置（拖拽会改它；重摆会覆盖它）
+    panel_pos: [Option<egui::Pos2>; 4],
     /// 上一帧各面板是否可见（用于"从关闭变打开 ⇒ 回默认格子"）
     prev_show: [bool; 4],
     /// 上一帧各面板的实际矩形（自检/调试用）
@@ -532,6 +536,8 @@ impl App {
             placed: [true; 4],
             last_screen: egui::Vec2::ZERO,
             view_area: egui::Rect::NOTHING,
+            reserved_bottom: 0.0,
+            panel_pos: [None; 4],
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
@@ -676,7 +682,7 @@ impl App {
         self.view_area = area;
         let gap = 8.0;
         let w3 = ((area.width() - 2.0 * gap) / 3.0).floor();
-        let h_views = (area.height() * 0.62).floor();
+        let h_views = (area.height() - self.reserved_bottom - gap).max(150.0);
         // 面外夸张因子与视角都印在标题里：看图的人必须能一眼看出"哪些是放大的"
         let titles = [
             format!(
@@ -726,33 +732,28 @@ impl App {
             egui::pos2(screen.right() - 8.0, screen.bottom()),
         );
         let gap = 8.0;
-        let h_views = (area.height() * 0.62).floor();
-        let band_top = area.top() + h_views + gap;
-        let band_h = (area.height() - h_views - gap).max(80.0);
-        // 默认平铺：优先底部一行四块；宽度不够就 2×2；两种都必须完整塞进底部空档（不压三视口）。
-        // 位置用"槽位"算（含窗口外框 ~10 px），不做反馈式测量——那样会在两帧之间来回抖。
-        const CHROME: f32 = 10.0;
-        const TITLE: f32 = 54.0; // 标题栏 + 内边距的实测高度
+        // 默认平铺：宽度够就一行四块，否则 2×2；每块至少 HIGH 高。
+        // 底部放不下就**从三视口身上拿**（视口变矮），而不是把图表压扁。
+        const CHROME_W: f32 = 10.0;
+        const HEADER: f32 = 26.0; // 紧凑标题栏（18）+ 内边距
+        const HIGH: f32 = 140.0; // 目标绘图高度
         let avail_w = area.width() - gap;
-        let pw_a = ((avail_w - 5.0 * gap - 4.0 * CHROME) / 4.0).max(60.0);
-        let ph_a = (band_h - 2.0 * gap - TITLE).max(8.0);
-        // 窗口外框有 ~510 px 的最小宽度（标题栏 + 内容），所以窄窗口先试 2×2，再窄就一列四行：
-        // 宁可把面板压扁，也不许互相压住或跑出窗口。
-        let pw_b = ((avail_w - 3.0 * gap - 2.0 * CHROME) / 2.0).max(60.0);
-        let ph_b = ((band_h - 3.0 * gap) / 2.0 - TITLE).max(2.0);
-        let pw_c = (avail_w - 2.0 * gap - CHROME).max(60.0);
-        let ph_c = ((band_h - 5.0 * gap) / 4.0 - TITLE).max(2.0);
-        let (cols, pw, ph) = if pw_a >= 250.0 {
-            (4usize, pw_a, ph_a)
-        } else if pw_b >= 480.0 {
-            (2usize, pw_b, ph_b)
+        let pw_a = ((avail_w - 5.0 * gap - 4.0 * CHROME_W) / 4.0).max(60.0);
+        let cols0 = if pw_a >= 250.0 { 4usize } else { 2usize };
+        let rows0 = 4usize.div_ceil(cols0);
+        let pw = if cols0 == 4 {
+            pw_a
         } else {
-            (1usize, pw_c, ph_c)
+            ((avail_w - 3.0 * gap - 2.0 * CHROME_W) / 2.0).max(60.0)
         };
-        let sy = ph + TITLE + gap;
-        // 底部空档塞不下（小窗口）就让整排往上让一点——宁可临时压住视口下沿，也不允许重叠/出屏
-        let need = (4usize.div_ceil(cols) as f32) * sy;
-        let band_top = band_top.min((area.bottom() - gap - need).max(area.top() + gap));
+        // 需要的总高 + 至少给三视口留 150 px
+        let need = rows0 as f32 * (HIGH + HEADER + gap) + gap;
+        let view_floor = 150.0;
+        let band_top = (area.bottom() - need)
+            .max(area.top() + view_floor)
+            .min(area.bottom() - 60.0);
+        let ph = (((area.bottom() - band_top) - gap) / rows0 as f32 - HEADER - gap).clamp(40.0, 260.0);
+        self.reserved_bottom = area.bottom() - band_top + gap; // 下一帧三视口按这个变矮
         // 布局参数变了、或者还在启动后的"稳定期"内：重新摆一遍（之后位置归用户）
         let mut relayout = self.settle > 0;
         if relayout && !self.areas_reset {
@@ -787,25 +788,62 @@ impl App {
             if !self.prev_show[k] && *shown {
                 relayout = true;
             }
-            let mut open = *shown;
+            if !*shown {
+                init[k] = false;
+                continue; // 关掉的面板不建窗口
+            }
             let want = cursor;
+            let mut close = false;
+            let mut drag = egui::Vec2::ZERO;
             let mut win = egui::Window::new(*title)
                 .id(egui::Id::new(("chart_panel", k)))
-                .open(&mut open)
-                .movable(true)
-                .resizable(!relayout) // 重摆期间不许 egui 按记忆调尺寸，摆完再放开
+                .title_bar(false) // 自带一条 18 px 的紧凑标题栏（左对齐小字 + ×）
+                .movable(false) // 拖动由标题栏自己处理
+                .resizable(true)
                 .collapsible(false);
             if relayout {
-                win = win.current_pos(want).fixed_size([pw, ph]);
-            } else {
-                win = win.default_size([pw, ph]);
+                self.panel_pos[k] = Some(want);
             }
-            let r = match k {
-                0 => win.show(ctx, |ui| self.chart_panel(ui, 0, &snap, egui::vec2(pw, ph))),
-                1 => win.show(ctx, |ui| self.chart_panel(ui, 1, &snap, egui::vec2(pw, ph))),
-                2 => win.show(ctx, |ui| self.chart_panel(ui, 2, &snap, egui::vec2(pw, ph))),
-                _ => win.show(ctx, |ui| self.chart_panel(ui, 3, &snap, egui::vec2(pw, ph))),
-            };
+            let pos_now = self.panel_pos[k].unwrap_or(want);
+            win = win.current_pos(pos_now).fixed_size([pw, ph]);
+            let r = win.show(ctx, |ui| {
+                let (hrect, hresp) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::click_and_drag());
+                let p = ui.painter();
+                p.text(hrect.left_center() + egui::vec2(2.0, 0.0), egui::Align2::LEFT_CENTER,
+                       format!("#{k} {title}"), egui::FontId::proportional(11.0),
+                       egui::Color32::from_rgb(170, 190, 215));
+                let xr = egui::Rect::from_center_size(
+                    egui::pos2(hrect.right() - 9.0, hrect.center().y), egui::vec2(16.0, 16.0));
+                let xresp = ui.interact(xr, ui.id().with("close"), egui::Sense::click());
+                p.text(xr.center(), egui::Align2::CENTER_CENTER, "×",
+                       egui::FontId::proportional(13.0), egui::Color32::from_rgb(170, 170, 180));
+                if xresp.clicked() {
+                    close = true;
+                }
+                if hresp.dragged() {
+                    drag = hresp.drag_delta();
+                }
+                let hh = ph - 18.0;
+                self.chart_panel(ui, k, &snap, egui::vec2(pw, hh));
+            });
+            if close {
+                match k {
+                    0 => self.p_t_hub = false,
+                    1 => self.p_l0 = false,
+                    2 => self.p_e = false,
+                    _ => self.p_spec = false,
+                }
+            }
+            if drag != egui::Vec2::ZERO {
+                // 拖到哪算哪，但始终夹在窗口内
+                let np = pos_now + drag;
+                self.panel_pos[k] = Some(egui::pos2(
+                    np.x.clamp(area.left(), (area.right() - pw).max(area.left())),
+                    np.y.clamp(area.top(), (area.bottom() - 40.0).max(area.top())),
+                ));
+            }
+            let open = true;
             match k {
                 0 => self.p_t_hub = open,
                 1 => self.p_l0 = open,
@@ -1359,7 +1397,7 @@ impl App {
             ("e 偏心率", "  0 = 圆轨道；捕获会跳一档，大脑负责把它压回去"),
         ][idx];
         // 窄面板（四块并排时只有 ~200 pt）用短版说明，别让 chip 被面板边缘切掉
-        let narrow = rect.width() < 420.0;
+        let narrow = rect.width() < 560.0;
         let cap = if narrow {
             format!("{name}  {lo:.1} .. {hi:.1}")
         } else {
@@ -1393,8 +1431,8 @@ impl App {
         }
         let x0 = rect.left() + 8.0;
         let x1 = rect.right() - 8.0;
-        let y0 = rect.top() + 16.0;
-        let y1 = rect.bottom() - 13.0;
+        let y0 = rect.top() + 52.0; // 说明行 + 峰值行 + 两行参考标签之下才画曲线
+        let y1 = rect.bottom() - 12.0;
         let f_to_x = |f_mhz: f64| x0 + (x1 - x0) * (f_mhz / 50.0) as f32; // 0..50 mHz
         p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)],
                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
@@ -1425,7 +1463,8 @@ impl App {
                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 110, 140)));
                 y += 8.0;
             }
-            chip(egui::pos2(x + 3.0, rect.top() + 15.0 + 12.0 * idx as f32), label.clone(),
+            // 每条参考线一个自己的行：两条频率靠得很近也不会互相压住
+            chip(egui::pos2(x + 3.0, rect.top() + 32.0 + 12.0 * idx as f32), label.clone(),
                  egui::Color32::from_rgb(150, 150, 175));
         }
         let excited = self.sim.spec.max_abs > 1e-6;
@@ -1437,7 +1476,7 @@ impl App {
         } else {
             format!("本场景：末端 2 t + 控制 → 峰移至 {f1:.2} mHz（{:+.1}% vs 裸系绳）", (f1 / F_FLEX_MHZ - 1.0) * 100.0)
         };
-        let narrow = rect.width() < 420.0;
+        let narrow = rect.width() < 560.0;
         let peak_txt = if narrow {
             format!("峰1 {f1:.2} mHz ({t1:.0} s)  峰2 {f2:.2} mHz ({t2:.0} s)")
         } else {
@@ -1447,7 +1486,8 @@ impl App {
             )
         };
         let w = p.layout_no_wrap(peak_txt.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
-        chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 3.0), peak_txt,
+        // 峰值读数独占第二行（右对齐），不再和说明行/参考标签抢同一条线
+        chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 15.0), peak_txt,
              egui::Color32::from_rgb(200, 180, 255));
         let cap = if narrow {
             format!("频谱 flex_rms · 0..50 mHz{}", if excited { "" } else { " · 面外未受激" })
@@ -1602,12 +1642,26 @@ fn main() -> eframe::Result<()> {
         );
         for _ in 0..n {
             app.tick();
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            // PANELSCREEN=WxH：用合成屏幕尺寸跑（布局自检不受显示器实际分辨率限制）
+            let mut raw = egui::RawInput::default();
+            if let Ok(spec) = std::env::var("PANELSCREEN") {
+                if let Some((w, h)) = spec.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)));
+                    }
+                }
+            }
+            let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| app.ui(ui));
                 app.show_panels(ctx); // 与 update() 同一条路径：窗口也算自检的一部分
             });
         }
         if std::env::var("PANELRECTS").is_ok() {
+            for k in 0..4 {
+                let r = app.last_rects[k];
+                println!("TEMP rect[{k}] = [{:.0},{:.0}]-[{:.0},{:.0}]  h = {:.0}  plot ≈ {:.0}",
+                         r.min.x, r.min.y, r.max.x, r.max.y, r.height(), r.height() - 26.0 - 20.0);
+            }
             let mut bad = 0;
             for i in 0..4 {
                 for j in (i + 1)..4 {
@@ -1711,6 +1765,8 @@ impl App {
             placed: [true; 4],
             last_screen: egui::Vec2::ZERO,
             view_area: egui::Rect::NOTHING,
+            reserved_bottom: 0.0,
+            panel_pos: [None; 4],
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
