@@ -284,13 +284,9 @@ fn run_rendezvous_mode() {
         off.miss
     );
     println!(
-        "  ON : miss < {:.0} m? {} ({:.1} m)   dv < {:.0} m/s? {} ({:.2} m/s)",
-        RDV_TOL_MISS,
-        if on.miss < RDV_TOL_MISS { "是" } else { "否" },
-        on.miss,
-        RDV_TOL_DV,
-        if on.dv < RDV_TOL_DV { "是" } else { "否" },
-        on.dv
+        "  ON : 可达域 miss {:.1} m + dv {:.2} m/s × {:.0} s = {:.1} m ≤ {:.0} m? {}  (余量 {:+.1} m)",
+        on.miss, on.dv, RDV_GRAPPLE_T, on.miss + on.dv * RDV_GRAPPLE_T, RDV_GRAPPLE_REACH,
+        if on.margin >= 0.0 { "是" } else { "否" }, on.margin
     );
     let l0_ref = off.l0_end; // OFF 模式下绞盘不动，末值就是标称值
     let trim_ok = |o: &RendezvousOutcome| {
@@ -334,7 +330,7 @@ fn run_rendezvous_mode() {
         // 验收判据（RFC-0001 §2.3）：miss < 50 m、dv < 5 m/s、捕获、峰值绞盘 <= 0.1 m/s、无松弛
         let ok = o.captured
             && o.miss < RDV_RFC_MISS
-            && o.dv < RDV_TOL_DV
+            && o.dv < RDV_GRAPPLE_T * 0.0 + 5.0
             && o.max_winch_rate <= RDV_MAX_RATE + 1e-9
             && o.slack_s == 0.0;
         sweep_all_ok &= ok;
@@ -383,9 +379,8 @@ fn run_rendezvous_mode() {
         }
     }
     println!(
-        "  扫描结论: miss < {:.0} m + dv < {:.0} m/s + 捕获 + 绞盘峰值 <= {:.2} m/s + 无松弛 —— {}",
+        "  扫描结论: 捕获（可达域内）+ miss < {:.0} m + 绞盘峰值 <= {:.2} m/s + 无松弛 —— {}",
         RDV_RFC_MISS,
-        RDV_TOL_DV,
         RDV_MAX_RATE,
         if sweep_all_ok { "全部通过" } else { "存在失败行" }
     );

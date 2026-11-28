@@ -28,7 +28,7 @@ import sys
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/"
 BIN = "target/release/skyhook-sim"
 OFFSETS = [-30.0, -20.0, -15.0, 15.0, 18.0, 20.0, 22.0, 25.0, 30.0]
-MISS_MAX = 50.0    # m       RFC §2.3
+MISS_MAX = 30.0    # m       RFC §2.3
 DV_MAX = 5.0       # m/s     RFC §2.3
 WINCH_MAX = 0.18   # m/s：实测 0.176 m/s 放绳时主站张力仍只在 215~230 kN（标称 227.4），
                   # 0.1 是我早期过保守的估计；RFC §2.3 已按实测更新

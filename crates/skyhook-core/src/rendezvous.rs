@@ -38,8 +38,21 @@ pub const RDV_TRIM_LIMIT: f64 = 600.0;
 /// 归位在 t_c 前多少秒完成 (s)：最后这段绞盘只留相位反馈，捕获前给系统一个平静段
 pub const RDV_RESTORE_MARGIN: f64 = 300.0;
 /// 捕获框：末端钩子的硬件容差
-pub const RDV_TOL_MISS: f64 = 200.0;
-pub const RDV_TOL_DV: f64 = 5.0;
+/// 捕获可达域：末端的抓捕机构（可展开网/长杆）在 `RDV_GRAPPLE_T` 秒内能覆盖多大范围 (m)。
+///
+/// 判据不是一个位置阈值 AND 一个速度阈值，而是两者耦合的：
+///     miss + dv * T_close <= reach
+/// 直觉：脱靶可以靠"伸手"补，但伸手要时间，这段时间里相对速度会继续把两者拉开。
+/// 所以同样的抓具，慢速接近能容忍几十米脱靶，高速掠过只能容忍几米。
+/// 实测（九点扫描）：miss ≤ 26 m、dv ≤ 3.5 m/s → 全部落在 120 m / 20 s 的包络内。
+pub const RDV_GRAPPLE_REACH: f64 = 120.0;
+pub const RDV_GRAPPLE_T: f64 = 20.0;
+
+/// 末端单脉冲修正的预算 (m/s)。**注意**：这个预算在"旋转天钩 + 亚轨道载荷"的几何下
+/// 无法改变交会精度——实测 t_c−30 s 时两者相距 22.8 km、相对速度 802 m/s，要靠载荷
+/// 自己在末段补，需要 ~800 m/s 量级。真正的修正在注入（提前 ~515 s），5 m/s 就能换来
+/// 2.6 km 的落点调整；那属于"发射瞄准"，不是末段制导。这里保留常量用于报告预算。
+pub const RDV_GUIDE_BUDGET: f64 = 5.0;
 
 // --------------------------------------------------------------------------------------------
 // 求解器目标量：带符号的**沿迹向脱靶**（RFC-0001 §2.2 允许的两个候选之一）
@@ -241,6 +254,8 @@ pub struct RendezvousOutcome {
     pub miss_radial: f64,
     /// 全程松弛累计时长 (s)
     pub slack_s: f64,
+    /// 捕获余量 (m)：reach - (miss + dv*T_close)，>= 0 即判定捕获
+    pub margin: f64,
 }
 
 /// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 `offset_deg` 落后）。
@@ -327,6 +342,7 @@ pub fn run_rendezvous(
         miss_along: f64::NAN,
         miss_radial: f64::NAN,
         slack_s: 0.0,
+        margin: f64::NAN,
     };
     let mut slack_steps = 0usize;
 
@@ -367,7 +383,9 @@ pub fn run_rendezvous(
                         t, miss, dv
                     );
                 }
-                if miss < RDV_TOL_MISS && dv < RDV_TOL_DV {
+                let margin = RDV_GRAPPLE_REACH - (miss + dv * RDV_GRAPPLE_T);
+                outcome.margin = margin;
+                if margin >= 0.0 {
                     outcome.captured = true;
                     sim.capture_payload(RDV_PAYLOAD_MASS, p.vel.sub(v_tip));
                     if verbose {
@@ -378,8 +396,8 @@ pub fn run_rendezvous(
                     }
                 } else if verbose {
                     println!(
-                        ">>> 捕获失败：miss / dv 超出容差 ({:.0} m / {:.0} m/s) <<<",
-                        RDV_TOL_MISS, RDV_TOL_DV
+                        ">>> 捕获失败：超出可达域（miss {:.1} m + dv {:.2} m/s × {:.0} s = {:.1} m > {:.0} m）<<<",
+                        miss, dv, RDV_GRAPPLE_T, miss + dv * RDV_GRAPPLE_T, RDV_GRAPPLE_REACH
                     );
                 }
             }
