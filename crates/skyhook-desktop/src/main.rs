@@ -174,12 +174,16 @@ struct App {
     speed: f64,
     hist: Vec<(f64, f64, f64, f64)>, // t, T_hub(kN), L0(m), e
     flash_t: f64,
+    frames: usize,
+    /// `--shot <path>`：跑若干帧后向合成器要一张自身截图，落盘为 PPM 后退出。
+    shot: Option<String>,
+    shot_requested: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
         install_cjk_font(&cc.egui_ctx);
-        Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9 }
+        Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, shot: None, shot_requested: false }
     }
 
     fn advance(&mut self, steps: usize) {
@@ -252,35 +256,66 @@ impl App {
         ui.separator();
         ui.label(
             egui::RichText::new(format!(
-                "t = {:8.2} s   T_hub = {:6.1} kN ({:.3} T_nom)   a = {:7.2} km   e = {:.5}   \
-                 载荷 {:4.0} kg   v_tip = {:6.1} m/s   L0 = {:.2} m (标称 {:.2})   末端 {:4.0} kg   F_hub = {:4.0} N   {}{}",
+                "t = {:8.2} s   T_hub = {:6.1} kN ({:.3} T_nom)   a = {:7.2} km   e = {:.5}   {}{}",
                 snap.t,
                 snap.t_hub / 1e3,
                 snap.t_hub / snap.t_nom,
                 snap.a_alt,
                 snap.ecc,
-                snap.payload,
-                snap.tip_speed,
-                snap.l0,
-                snap.l0_ref,
-                snap.tip_mass,
-                snap.thrust,
                 if snap.captured { "已捕获 " } else { "" },
                 if snap.released { "已抛载" } else { "" },
             ))
             .monospace(),
         );
+        ui.label(
+            egui::RichText::new(format!(
+                "载荷 {:4.0} kg   末端 {:4.0} kg   v_tip = {:6.1} m/s   L0 = {:.2} m (标称 {:.2})   F_hub = {:4.0} N",
+                snap.payload,
+                snap.tip_mass,
+                snap.tip_speed,
+                snap.l0,
+                snap.l0_ref,
+                snap.thrust,
+            ))
+            .monospace(),
+        );
         ui.add_space(4.0);
 
-        let h = ui.available_height();
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 16.0) / 3.0;
-            view(ui, "宏观轨道", w, h * 0.62, |ui, rect| self.draw_macro(ui, rect, &snap));
-            view(ui, "共转系绳（弯曲 ×50）", w, h * 0.62, |ui, rect| self.draw_tether(ui, rect, &snap));
-            view(ui, "末端 2 km（网格 100 m）", w, h * 0.62, |ui, rect| self.draw_scope(ui, rect, &snap));
-        });
-        ui.add_space(4.0);
-        view(ui, "示波器：T_hub / L0 / e", ui.available_width(), h * 0.30, |ui, rect| self.draw_charts(ui, rect));
+        // 三视口 + 示波器：直接按像素算矩形，不走 Frame::group（它的边距会把第三块挤出窗口）
+        let area = ui.available_rect_before_wrap();
+        let gap = 8.0;
+        let w3 = ((area.width() - 2.0 * gap) / 3.0).floor();
+        let h_views = (area.height() * 0.62).floor();
+        let h_charts = area.height() - h_views - gap;
+        let titles = ["宏观轨道", "共转系绳（弯曲 ×50）", "末端 2 km（网格 100 m）"];
+        for i in 0..3usize {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(area.left() + i as f32 * (w3 + gap), area.top()),
+                egui::vec2(w3, h_views),
+            );
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 3.0, egui::Color32::from_rgb(10, 14, 24));
+            p.rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 56, 80)));
+            p.text(r.left_top() + egui::vec2(8.0, 5.0), egui::Align2::LEFT_TOP, titles[i],
+                   egui::FontId::proportional(12.0), egui::Color32::from_rgb(150, 175, 210));
+            let inner = egui::Rect::from_min_max(r.min + egui::vec2(4.0, 22.0), r.max - egui::vec2(4.0, 4.0));
+            match i {
+                0 => self.draw_macro(ui, inner, &snap),
+                1 => self.draw_tether(ui, inner, &snap),
+                _ => self.draw_scope(ui, inner, &snap),
+            }
+        }
+        let cr = egui::Rect::from_min_size(
+            egui::pos2(area.left(), area.top() + h_views + gap),
+            egui::vec2(area.width(), h_charts),
+        );
+        let p = ui.painter_at(cr);
+        p.rect_filled(cr, 3.0, egui::Color32::from_rgb(10, 14, 24));
+        p.rect_stroke(cr, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 56, 80)));
+        p.text(cr.left_top() + egui::vec2(8.0, 5.0), egui::Align2::LEFT_TOP, "示波器：T_hub / L0 / e",
+               egui::FontId::proportional(12.0), egui::Color32::from_rgb(150, 175, 210));
+        self.draw_charts(ui, egui::Rect::from_min_max(cr.min + egui::vec2(4.0, 22.0), cr.max - egui::vec2(4.0, 4.0)));
+        ui.allocate_space(area.size());
     }
 
     // ------------------------------------------------------------ 三个视口
@@ -339,8 +374,9 @@ impl App {
             egui::vec2(x * ca - y * sa, x * sa + y * ca)
         };
         let span = ((tx - hx).hypot(ty - hy)) as f32;
-        let scale = (rect.width() - 60.0) / span.max(1.0);
-        let base = rect.center();
+        let scale = (rect.width() - 40.0) / span.max(1.0);
+        // 以弦的中点作为屏幕中心：否则整条系绳会从面板正中往右画出面板
+        let base = rect.center() - egui::vec2(span * scale * 0.5, 0.0);
         let to_screen = |v: egui::Vec2| base + egui::vec2(v.x * scale, v.y * scale * 0.9);
         // 弯曲放大：取节点相对弦线的法向偏移 ×50
         let pts: Vec<egui::Pos2> = (0..NODES)
@@ -465,15 +501,6 @@ impl App {
     }
 }
 
-fn view(ui: &mut egui::Ui, title: &str, w: f32, h: f32, f: impl FnOnce(&mut egui::Ui, egui::Rect)) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(w);
-        ui.label(egui::RichText::new(title).small());
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w - 10.0, h), egui::Sense::hover());
-        f(ui, rect);
-    });
-}
-
 impl App {
     /// 每帧推进：暂停时不动，否则走 `speed * 50` 个物理步。
     /// `update()` 和 `--selftest` 都走这一条路径，避免"自检能跑、窗口不动"这种偏差。
@@ -487,11 +514,39 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick();
+        self.frames += 1;
         ctx.request_repaint(); // 连续动画
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(2.0);
             self.ui(ui);
         });
+        // 自截图：请求 -> 下一帧拿到 ColorImage -> 写 PPM -> 退出
+        if let Some(path) = self.shot.clone() {
+            if self.frames >= 30 && !self.shot_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                self.shot_requested = true;
+            }
+            let img = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = img {
+                let [w, h] = img.size;
+                let mut out = Vec::with_capacity(w * h * 3 + 32);
+                out.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());
+                for px in &img.pixels {
+                    out.extend_from_slice(&[px.r(), px.g(), px.b()]);
+                }
+                match std::fs::write(&path, &out) {
+                    Ok(()) => println!("screenshot: {path} ({w}x{h}) t={:.2}s", self.sim.t),
+                    Err(e) => eprintln!("screenshot 写入失败 {path}: {e}"),
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                std::process::exit(0);
+            }
+        }
     }
 }
 
@@ -522,15 +577,20 @@ fn main() -> eframe::Result<()> {
         );
         return Ok(());
     }
+    let shot = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1320.0, 860.0]),
         ..Default::default()
     };
-    eframe::run_native("Skyhook 2D", options, Box::new(|cc| Ok(Box::new(App::new(cc, Mode::Short)))))
+    eframe::run_native("Skyhook 2D", options, Box::new(move |cc| {
+        let mut app = App::new(cc, Mode::Short);
+        app.shot = shot;
+        Ok(Box::new(app))
+    }))
 }
 
 impl App {
     fn new_dummy() -> Self {
-        Self { sim: Sim::new(Mode::Short), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9 }
+        Self { sim: Sim::new(Mode::Short), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, shot: None, shot_requested: false }
     }
 }
