@@ -123,6 +123,14 @@ pub struct RendezvousPlan {
     pub launch_steps: usize,// 起跳到交会的整数步数
 }
 
+/// 状态估计误差（用于导航噪声灵敏度分析）：开局给整条系绳加的位置/速度偏差。
+/// 现实里这就是"以为的状态"与"真实状态"之差；瞄准点仍按名义预测给。
+#[derive(Clone, Copy, Default)]
+pub struct NavError {
+    pub dx: Vec2,
+    pub dv: Vec2,
+}
+
 /// 归一到 (-pi, pi]
 pub fn wrap_pi(mut a: f64) -> f64 {
     while a <= -PI {
@@ -274,12 +282,22 @@ pub fn run_rendezvous(
     offset_deg: f64,
     plan_a: f64,
     aim: Option<Vec2>,
+    nav: Option<NavError>,
 ) -> RendezvousOutcome {
     let verbose = csv.is_some();
     let cfg = SkyhookConfig::default();
     let dt = RDV_DT;
 
     let mut sim = Skyhook::new(&cfg);
+    if let Some(n) = nav {
+        for p in sim.rel_pos.iter_mut() {
+            *p = p.add(n.dx);
+        }
+        for v in sim.vel.iter_mut() {
+            *v = v.add(n.dv);
+        }
+        sim.compute_accelerations();
+    }
     let tip = sim.rel_pos.len() - 1;
     let l0_ref = sim.rest_len[0];
     // 层次控制器在本模式里全部不接入：
@@ -541,7 +559,7 @@ pub fn run_rendezvous(
 /// 求解器的试探点：跑一遍相位控制 ON 的交会（不写遥测、不打印过程），
 /// 返回目标量 f = 沿迹向脱靶 (m，有符号)。
 pub fn probe_along(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -> f64 {
-    run_rendezvous(plan, true, None, offset_deg, plan_a, None).miss_along
+    run_rendezvous(plan, true, None, offset_deg, plan_a, None, None).miss_along
 }
 
 /// 用割线法解前馈收绳幅度 A：目标量 f(A) = 沿迹向脱靶 (m)，零点即最小脱靶点。

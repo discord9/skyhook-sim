@@ -79,7 +79,10 @@ a dry run of the same deterministic trajectory gives the tip's actual arrival po
 3-iteration Newton solve spends **0.03 m/s of injection Δv** to land the payload there.
 Nine offsets (−30…30°) all capture with **0.000 m miss** (perfect state knowledge, so this is
 the mechanism limit, not the engineering one) and 0.7–3.5 m/s of closing speed, which the
-coupled reach envelope absorbs.
+coupled reach envelope absorbs. A navigation-noise sweep makes the gap explicit: over the
+7 949 s prediction horizon the pointing error is amplified **×25 in position and 21.9 m per
+mm/s in velocity**, i.e. a 120 m capture envelope needs the tip's state estimated to ~2 m and
+~2 mm/s.
 
 ## Browser demo
 

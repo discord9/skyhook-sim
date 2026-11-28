@@ -246,13 +246,14 @@ fn run_rendezvous_mode() {
     );
 
     // 干跑一次拿到"端点实际会在哪"（确定性轨迹），再拿它当注入瞄准点跑正式的那次
-    let dry = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None);
+    let dry = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, None);
     let off = run_rendezvous(
         &plan,
         false,
         Some("telemetry_rdv_off.csv"),
         RDV_PHASE_ERR_DEG,
         plan_a,
+        None,
         None,
     );
     let on = run_rendezvous(
@@ -262,6 +263,7 @@ fn run_rendezvous_mode() {
         RDV_PHASE_ERR_DEG,
         plan_a,
         Some(dry.tip_at_tc),
+        None,
     );
 
     println!("\n=== 交会模式对比 (t_c = {:.2}s) ===", plan.t_c);
@@ -330,8 +332,8 @@ fn run_rendezvous_mode() {
     let mut sweep_all_ok = true;
     for &offset in &RDV_SWEEP_DEG {
         let (a, n) = solve_plan(&plan, offset);
-        let dry = run_rendezvous(&plan, true, None, offset, a, None);
-        let o = run_rendezvous(&plan, true, None, offset, a, Some(dry.tip_at_tc));
+        let dry = run_rendezvous(&plan, true, None, offset, a, None, None);
+        let o = run_rendezvous(&plan, true, None, offset, a, Some(dry.tip_at_tc), None);
         // 验收判据（RFC-0001 §2.3）：miss < 50 m、dv < 5 m/s、捕获、峰值绞盘 <= 0.1 m/s、无松弛
         let ok = o.captured
             && o.miss < RDV_RFC_MISS
@@ -389,6 +391,31 @@ fn run_rendezvous_mode() {
         RDV_MAX_RATE,
         if sweep_all_ok { "全部通过" } else { "存在失败行" }
     );
+    // 导航噪声灵敏度：瞄准点仍用名义预测（aim0），但真值给整条系绳加位置/速度偏差。
+    // 现实里"估计状态"和"真实状态"的差就是这样进入脱靶的 —— 这是把 0.000 m 翻译成
+    // "端点状态要估多准"的那一步。
+    println!("\n=== 导航噪声灵敏度（瞄准用名义预测，真值加偏差；每个 σ 扫 8 个方位取最大）===");
+    println!("{:>10} | {:>12} | {:>10} | {:>14}", "σ_pos(m)", "σ_vel(mm/s)", "最大 miss(m)", "增益");
+    let aim0 = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, None).tip_at_tc;
+    for (sp, sv) in [(1.0, 0.0), (3.0, 0.0), (10.0, 0.0), (0.0, 1.0), (0.0, 5.0)] {
+        let mut worst = 0.0f64;
+        for k in 0..8 {
+            let a = k as f64 * std::f64::consts::TAU / 8.0;
+            let (c, s2) = (a.cos(), a.sin());
+            let nav = skyhook_core::rendezvous::NavError {
+                dx: Vec2::new(sp * c, sp * s2),
+                dv: Vec2::new(sv * 1e-3 * c, sv * 1e-3 * s2),
+            };
+            let o = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, Some(aim0), Some(nav));
+            worst = worst.max(o.miss);
+        }
+        let gain = if sp > 0.0 {
+            format!("{:.0}×（无量纲）", worst / sp)
+        } else {
+            format!("{:.1} m / (mm/s)", worst / sv.max(1e-9))
+        };
+        println!("{:10.1} | {:12.1} | {:10.1} | {:>14}", sp, sv, worst, gain);
+    }
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
 
