@@ -6,6 +6,20 @@ use skyhook_core::rendezvous::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+/// 短程/长程模式的 3D 注入参数。
+///
+/// 三者（捕获速度差的 z 分量、抛载速度差的 z 分量、t = 0 的法向速度冲击）默认全零，
+/// 此时整个运行与旧的纯平面场景**逐位相同**：z 通道上每次只是 `v − 0·k` / `v + 0.0`。
+#[derive(Clone, Copy)]
+struct Injection {
+    /// 载荷相对末端的速度差 (m/s)：捕获冲击，`Vec3::xy(-40, 30)` 的 z 由 `--capture-dz` 给
+    capture_dv: Vec3,
+    /// 载荷相对末端的速度差 (m/s)：抛载冲击，默认 (0, 0, 0) = 旧行为
+    release_dv: Vec3,
+    /// t = 0 的零净动量法向速度冲击 (m/s)：`--kick-z`
+    kick_z: f64,
+}
+
 fn run_experiment(
     name: &str,
     enable_spinal: bool,
@@ -13,10 +27,14 @@ fn run_experiment(
     enable_brain: bool,
     csv_path: &str,
     long_mode: bool,
+    inj: Injection,
 ) {
     let cfg = SkyhookConfig::default();
     let seg_len = cfg.total_len / cfg.n_segments as f64;
     let mut sim = Skyhook::new(&cfg);
+    // t = 0 的法向速度冲击（`--kick-z`；零净动量，质心不动）。默认 0 = 一步浮点运算都不加。
+    // 放在读 t = 0 观测量（质心、标称张力、l0_ref）之前：这些量本来就不受它影响。
+    apply_kick_z(&mut sim, inj.kick_z);
     // 大脑层的目标高度取质心的初始半径（默认 520 km），而不是主站高度 cfg.altitude：
     // 质心在主站上方 20 km，用主站高度当目标会把整条系绳拉到设计点以下 20 km。
     let (cm0, _, _, _) = sim.diagnostics();
@@ -47,7 +65,11 @@ fn run_experiment(
     let mut released = false;
     let mut release_t: Option<f64> = None;
     let mut release_step = 0usize;
+    let mut tip_vz_after_release = f64::NAN; // 抛载后末端的法向速度 (m/s)：证明 dv 真的进了 z 通道
     let (mut hub_min_after_release, mut hub_max_after_release) = (f64::INFINITY, 0.0f64);
+    // 面外可观测量：逐采样点的 max_i |z_i − z_hub|，以及全程峰值 / 末采样值
+    let mut peak_z = 0.0f64;
+    let mut z_end = 0.0f64;
     // 偏心率矢量模 |e|（Phase A 起 e 是 Vec3，平面场景 z = 0）：
     // e = (1/mu)[(v^2 - mu/r) r - (r.v) v]，只取模长作轨道形状观测
     let ecc_abs = |r: Vec3, v: Vec3| {
@@ -61,7 +83,7 @@ fn run_experiment(
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
-        "t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n,a_alt_km,ecc"
+        "t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n,a_alt_km,ecc,max_z_m"
     )
     .unwrap();
 
@@ -74,10 +96,14 @@ fn run_experiment(
 
         // 设计相位（系绳指向地球）触发末端捕获载荷冲击
         if step == capture_step {
-            sim.capture_payload(2_000.0, Vec3::xy(-40.0, 30.0));
+            sim.capture_payload(2_000.0, inj.capture_dv);
             println!(
-                ">>> t = {:.1}s: 触发 2t 载荷捕获冲击 (dv_err = 50 m/s) <<<",
-                t
+                ">>> t = {:.1}s: 触发 2t 载荷捕获冲击 (dv_err = ({:+.1}, {:+.1}, {:+.1}) m/s, |dv| = {:.2} m/s) <<<",
+                t,
+                inj.capture_dv.x,
+                inj.capture_dv.y,
+                inj.capture_dv.z,
+                inj.capture_dv.norm()
             );
         }
 
@@ -85,12 +111,23 @@ fn run_experiment(
         if step > capture_step && !released && sim.tip_radial_alignment() > 0.999 {
             let tip = sim.mass.len() - 1;
             let (m_before, t_tip_before) = (sim.mass[tip], sim.tensions[tip - 1]);
-            sim.release_payload(2_000.0);
+            sim.release_payload(2_000.0, inj.release_dv);
             released = true;
             release_t = Some(t);
             release_step = step;
-            println!(">>> t = {:.1}s: tip-up 抛载 2.0 t（末端质量 {:.0} -> {:.0} kg，末端张力 {:.1} kN）<<<",
-                t, m_before, sim.mass[tip], t_tip_before / 1000.0);
+            tip_vz_after_release = sim.vel[tip].z;
+            println!(
+                ">>> t = {:.1}s: tip-up 抛载 2.0 t（末端质量 {:.0} -> {:.0} kg，末端张力 {:.1} kN，\
+                 dv = ({:+.1}, {:+.1}, {:+.1}) m/s，抛载后末端 vz = {:+.6} m/s）<<<",
+                t,
+                m_before,
+                sim.mass[tip],
+                t_tip_before / 1000.0,
+                inj.release_dv.x,
+                inj.release_dv.y,
+                inj.release_dv.z,
+                tip_vz_after_release
+            );
         }
 
         // 抛载后 30 s 内主站张力的变化范围（卸载波向上游传播 + 新的平衡态）
@@ -120,11 +157,15 @@ fn run_experiment(
             let cm_alt_km = (cm_pos.norm() - R_EARTH) / 1000.0;
             let t_hub = sim.tensions[0] / 1000.0;
             let t_tip = sim.tensions[sim.tensions.len() - 1] / 1000.0;
+            // 面外可观测量：本采样点各节点相对主站的法向最大偏移（平面运行恒为 0）
+            let max_z = max_z_rel_hub(&sim);
+            peak_z = peak_z.max(max_z);
+            z_end = max_z;
             // 等效半长轴高度：慢环的关键观测量（质心瞬时高度会被残余偏心率带着上下摆 40 km）
             let a_alt_km = (1.0 / (2.0 / cm_pos.norm() - cm_vel.dot(cm_vel) / MU) - R_EARTH) / 1000.0;
             writeln!(
                 writer,
-                "{:.2},{:.3},{:.3},{:.2},{:.4},{:.6},{},{:.2},{:.3},{:.6}",
+                "{:.2},{:.3},{:.3},{:.2},{:.4},{:.6},{},{:.2},{:.3},{:.6},{:.6}",
                 t,
                 t_hub,
                 t_tip,
@@ -134,7 +175,8 @@ fn run_experiment(
                 if is_slack { 1 } else { 0 },
                 sim.hub_thrust.norm(),
                 a_alt_km,
-                ecc_abs(cm_pos, cm_vel)
+                ecc_abs(cm_pos, cm_vel),
+                max_z
             )
             .unwrap();
         }
@@ -197,6 +239,29 @@ fn run_experiment(
         ecc_abs(cm_pos, cm_vel),
         csv_path
     );
+    // 3D 注入与面外观测（默认全零 / 全零列：一眼能分辨 2D 运行与 3D 运行）
+    println!(
+        "3D 注入 [{}]: 捕获 dv = ({:+.1}, {:+.1}, {:+.3}) m/s (|dv| = {:.3}), \
+         抛载 dv = ({:+.1}, {:+.1}, {:+.3}) m/s (|dv| = {:.3}), 抛载后末端 vz = {}, \
+         kick_z = {:+.3} m/s, 末态 max_z_m = {:.6} m, 全程峰值 max_z_m = {:.4} m",
+        name,
+        inj.capture_dv.x,
+        inj.capture_dv.y,
+        inj.capture_dv.z,
+        inj.capture_dv.norm(),
+        inj.release_dv.x,
+        inj.release_dv.y,
+        inj.release_dv.z,
+        inj.release_dv.norm(),
+        if tip_vz_after_release.is_nan() {
+            "未抛载".to_string()
+        } else {
+            format!("{:+.6} m/s", tip_vz_after_release)
+        },
+        inj.kick_z,
+        z_end,
+        peak_z
+    );
 }
 
 
@@ -215,6 +280,19 @@ fn run_experiment(
 fn run_rendezvous_mode() {
     let t_start = std::time::Instant::now();
     let plan = rendezvous_plan();
+    // 3D 导航注入：`NavError{dx,dv}` 的 z 分量（默认全 0 = 与旧的纯平面交会逐位相同）。
+    // 载荷轨迹是纯二体（在轨道面内），所以唯一的 3D 通道就是"真值系绳状态 vs 估计状态"的差。
+    let nav_dz = oop_arg("--nav-dz", 0.0);
+    let nav_dvz = oop_arg("--nav-dvz", 0.0);
+    let nav_head = if nav_dz != 0.0 || nav_dvz != 0.0 {
+        // 头条三遍（干跑 / OFF / ON）共用同一条纯 z 向导航偏差；全 0 时保持 None（逐位不变）
+        Some(NavError {
+            dx: Vec3::new(0.0, 0.0, nav_dz),
+            dv: Vec3::new(0.0, 0.0, nav_dvz),
+        })
+    } else {
+        None
+    };
     println!(
         "交会预扫描: t_c = {:.2}s (step {}), 交会点高度 {:.2} km, 速度 {:.1} m/s, 末端方向 {:.4} rad, 标称角速度 {:.6} rad/s",
         plan.t_c,
@@ -234,6 +312,20 @@ fn run_rendezvous_mode() {
     );
     println!("  层次控制器在本模式下不接入（相位模式独占 rest_len[0]，大脑推力会推走交会点）");
     println!(
+        "  3D 导航注入: NavError.dx.z = {:+.3} m, NavError.dv.z = {:+.6} m/s{}",
+        nav_dz,
+        nav_dvz,
+        if nav_head.is_none() {
+            "（默认全 0 = 纯平面交会）".to_string()
+        } else {
+            format!(
+                "；|dx.z| 相对交会点高度 {:.2} km、|dv.z| 相对 {:.1} m/s 的末端速度",
+                (plan.tip_pos.norm() - R_EARTH) / 1000.0,
+                plan.tip_vel.norm()
+            )
+        }
+    );
+    println!(
         "  {:.0} deg 相位误差对应的末端偏离: {:.1} km；前馈幅度 A 由割线法在线求解（目标 = 沿迹向脱靶 = 0）, k_p = {:.2} m/s/rad, 限速 {:.2} m/s",
         RDV_PHASE_ERR_DEG,
         2.0 * 80_000.0 * (0.5 * RDV_PHASE_ERR_DEG.to_radians()).sin().abs() / 1000.0,
@@ -249,7 +341,7 @@ fn run_rendezvous_mode() {
     );
 
     // 干跑一次拿到"端点实际会在哪"（确定性轨迹），再拿它当注入瞄准点跑正式的那次
-    let dry = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, None);
+    let dry = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, nav_head);
     let off = run_rendezvous(
         &plan,
         false,
@@ -257,7 +349,7 @@ fn run_rendezvous_mode() {
         RDV_PHASE_ERR_DEG,
         plan_a,
         None,
-        None,
+        nav_head,
     );
     let on = run_rendezvous(
         &plan,
@@ -266,7 +358,7 @@ fn run_rendezvous_mode() {
         RDV_PHASE_ERR_DEG,
         plan_a,
         Some(dry.tip_at_tc),
-        None,
+        nav_head,
     );
 
     println!("\n=== 交会模式对比 (t_c = {:.2}s) ===", plan.t_c);
@@ -399,15 +491,17 @@ fn run_rendezvous_mode() {
     // "端点状态要估多准"的那一步。
     println!("\n=== 导航噪声灵敏度（瞄准用名义预测，真值加偏差；每个 σ 扫 8 个方位取最大）===");
     println!("{:>10} | {:>12} | {:>10} | {:>14}", "σ_pos(m)", "σ_vel(mm/s)", "最大 miss(m)", "增益");
-    let aim0 = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, None).tip_at_tc;
+    let aim0 =
+        run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None, nav_head).tip_at_tc;
     for (sp, sv) in [(1.0, 0.0), (3.0, 0.0), (10.0, 0.0), (0.0, 1.0), (0.0, 5.0)] {
         let mut worst = 0.0f64;
         for k in 0..8 {
             let a = k as f64 * std::f64::consts::TAU / 8.0;
             let (c, s2) = (a.cos(), a.sin());
-            let nav = skyhook_core::rendezvous::NavError {
-                dx: Vec3::xy(sp * c, sp * s2),
-                dv: Vec3::xy(sv * 1e-3 * c, sv * 1e-3 * s2),
+            // 平面方位扫描 + `--nav-dz` / `--nav-dvz` 给的 z 分量（默认 0：与旧运行逐位相同）
+            let nav = NavError {
+                dx: Vec3::new(sp * c, sp * s2, nav_dz),
+                dv: Vec3::new(sv * 1e-3 * c, sv * 1e-3 * s2, nav_dvz),
             };
             let o = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, Some(aim0), Some(nav));
             worst = worst.max(o.miss);
@@ -419,6 +513,36 @@ fn run_rendezvous_mode() {
         };
         println!("{:10.1} | {:12.1} | {:10.1} | {:>14}", sp, sv, worst, gain);
     }
+    // 3D 注入与面外观测。
+    // 注意：本模式的状态（含逐节点 rel_pos）在 rendezvous.rs 内部构造，本半区不改那个文件，
+    // 所以拿不到"逐节点 max_i |z_i − z_hub|"。这里改用 RendezvousOutcome 已经带出来的
+    // 交会时刻末端状态（tip_at_tc / vel_at_tc）作为 z 通道的观测：全平面运行时两者严格为 0。
+    println!(
+        "3D 注入 [--rendezvous]: 导航 NavError.dx.z = {:+.3} m, NavError.dv.z = {:+.6} m/s, \
+         kick_z = {}, 捕获 dv = 载荷/末端实测状态差（3D 含 z，OFF {:.3} / ON {:.3} m/s）, 抛载 dv = - \
+         （本模式不抛载）",
+        nav_dz,
+        nav_dvz,
+        if has_arg("--kick-z") {
+            format!("{:+.3} m/s 被忽略（状态在 rendezvous.rs 内构造，本半区不改该文件）", oop_arg("--kick-z", 0.0))
+        } else {
+            "0（未给 --kick-z）".to_string()
+        },
+        off.dv,
+        on.dv
+    );
+    println!(
+        "  max_z_m（可用观测量 = 交会时刻末端 z / vz）: OFF {:+.6} m / {:+.6} m/s, ON {:+.6} m / {:+.6} m/s{}",
+        off.tip_at_tc.z,
+        off.vel_at_tc.z,
+        on.tip_at_tc.z,
+        on.vel_at_tc.z,
+        if off.tip_at_tc.z == 0.0 && on.tip_at_tc.z == 0.0 {
+            " —— 全平面（2D）交会"
+        } else {
+            " —— 3D 交会：面外自由度被导航偏差点着了"
+        }
+    );
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
 
@@ -433,6 +557,40 @@ fn oop_arg(flag: &str, default: f64) -> f64 {
         }
     }
     default
+}
+
+/// 某个开关出现过没有（用于"两个开关都给"的冲突提示）
+fn has_arg(flag: &str) -> bool {
+    std::env::args().any(|a| a == flag)
+}
+
+/// 零净动量的法向（ẑ）速度冲击：末端 `+vz`，主站 `−vz·m_tip/m_hub`。
+///
+/// 与 `--out-of-plane` 的冲击是**同一个操作**：那里法向 n̂ 由初始总角动量给出，而平面平衡态
+/// 下 h 的 x/y 分量逐位为 0，于是 n̂ 逐位 = ẑ（见 control.rs 的 ORBIT_NORMAL）。质心速度按
+/// 构造不变（`m_tip·vz − m_hub·vz·m_tip/m_hub = 0`），所以它只点着面外自由度。
+/// `vz = 0` 时直接返回：默认运行在 z 通道上一次浮点运算都不做。
+fn apply_kick_z(sim: &mut Skyhook, vz: f64) {
+    if vz == 0.0 {
+        return;
+    }
+    let hub = 0usize;
+    let tip = sim.rel_pos.len() - 1;
+    let (m_hub, m_tip) = (sim.mass[hub], sim.mass[tip]);
+    sim.vel[tip] = sim.vel[tip].add(Vec3::new(0.0, 0.0, vz));
+    sim.vel[hub] = sim.vel[hub].sub(Vec3::new(0.0, 0.0, vz * m_tip / m_hub));
+}
+
+/// 面外观测量：`max_i |z_i − z_hub|`（各节点相对主站的法向偏移的空间最大值，m）。
+///
+/// 浮动原点把节点 0 锚在原点，所以 `z_hub` 恒为 +0.0；这里仍然显式减掉，免得依赖那个巧合。
+/// 平面运行恒为 0（z 逐位保持 +0.0），非零即证明注入真的激励了面外自由度。
+fn max_z_rel_hub(sim: &Skyhook) -> f64 {
+    let z_hub = sim.rel_pos[0].z;
+    sim.rel_pos
+        .iter()
+        .map(|p| (p.z - z_hub).abs())
+        .fold(0.0, f64::max)
 }
 
 // ============================================================================================
@@ -481,6 +639,8 @@ struct OopRun {
     beta0_deg: f64,
     flex0_m: f64,
     flex_max_m: f64,
+    // 面外观测量 max_i |z_i − z_hub| 的全程峰值 (m)
+    max_z_m: f64,
     // 平面倾角 acos(h_z/|h|)：t = 0 的值与全程最大值（deg）
     plane_tilt0_deg: f64,
     plane_tilt_max_deg: f64,
@@ -610,6 +770,7 @@ fn run_out_of_plane(
     let mut hub_max = 0.0f64;
     let mut slack_steps = 0usize;
     let mut flex_max = 0.0f64;
+    let mut max_z = 0.0f64;
     let mut plane_tilt_max = 0.0f64;
     let mut beta_env = [0.0f64; 3];
     // 自转周期：逐圈包络的时间窗
@@ -664,6 +825,7 @@ fn run_out_of_plane(
             betas.push(beta_deg);
             flexes.push(st.flex_rms);
             flex_max = flex_max.max(st.flex_rms);
+            max_z = max_z.max(max_z_rel_hub(&sim));
             max_thrust = max_thrust.max(ctrl.f_cmd.abs());
 
             if step == 0 {
@@ -705,6 +867,7 @@ fn run_out_of_plane(
         beta0_deg: st0.beta.to_degrees(),
         flex0_m: st0.flex_rms,
         flex_max_m: flex_max,
+        max_z_m: max_z,
         plane_tilt0_deg,
         plane_tilt_max_deg: plane_tilt_max,
         beta_env,
@@ -970,6 +1133,18 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
             "（--oop-control 才写 telemetry_oop_ctrl.csv）"
         }
     );
+    // 3D 注入与面外观测量（本模式没有捕获/抛载：扰动就是 t = 0 的零净动量法向冲击）
+    println!(
+        "3D 注入 [--out-of-plane]: kick_z = {:+.4} m/s（零净动量 ẑ 冲击, t = 0；= --out-of-plane 的 vz）, \
+         捕获 dv = - , 抛载 dv = - , 全程 max_z_m: off {:.4} m, scaling {:.4} m{}",
+        vz,
+        off.max_z_m,
+        scaling.max_z_m,
+        match on.as_ref() {
+            Some(r) => format!(", on[反例] {:.4} m", r.max_z_m),
+            None => String::new(),
+        }
+    );
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
 
@@ -1018,6 +1193,9 @@ struct LorentzRun {
     cm_alt1_km: f64,
     slack_s: f64,
     e_p2p: f64, // 采样能量的峰峰值：Velocity Verlet 的 O(dt²) 能量摆动幅度
+    // 面外观测量 max_i |z_i − z_hub|：全程峰值 / 末采样值 (m)。纯平面档恒为 0
+    max_z_m: f64,
+    z_end_m: f64,
     energies: Vec<f64>,
     cm_samples: Vec<(Vec3, Vec3)>, // 每个采样点的 (r_CM, v_CM)
 }
@@ -1104,13 +1282,25 @@ fn lorentz_summary(sim: &Skyhook) -> (Vec3, f64) {
 }
 
 /// 跑一次 `--lorentz` 场景：默认平衡态 + 恒定电流 + 无控自由积分。
-fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> LorentzRun {
+fn run_lorentz(
+    current: Option<f64>,
+    steps: usize,
+    csv_path: Option<&str>,
+    kick_z: f64,
+) -> LorentzRun {
     let cfg = SkyhookConfig::default();
     let mut sim = Skyhook::new(&cfg);
     sim.lorentz = current.map(|c| Lorentz { current: c });
     if current.map_or(false, |c| c != 0.0) {
         // `new()` 里算 acc 的时候还没有磁场：设了电流就必须重算，否则第一步的半步 kick
         // 漏掉洛伦兹力，能量账会立刻留下 Σ m v·δv 量级的固定偏置（约 1e2 J）。
+        sim.compute_accelerations();
+    }
+    // t = 0 的法向速度冲击（`--kick-z`，默认 0 = 不动）。零净动量 ⇒ 质心速度不变，但速度变量
+    // 变了，加速度里的阻尼项（c·ṡ）就要重算，否则第一步的半步 kick 能量账对不上。
+    // 本模式无控、无捕获、无抛载：这是它唯一的注入通道。
+    apply_kick_z(&mut sim, kick_z);
+    if kick_z != 0.0 {
         sim.compute_accelerations();
     }
     let m_tot: f64 = sim.mass.iter().sum();
@@ -1140,6 +1330,8 @@ fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> Lo
 
     let mut energies: Vec<f64> = Vec::new();
     let mut cm_samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut max_z = 0.0f64;
+    let mut z_end = 0.0f64;
     let mut work = 0.0f64;
     let mut work_abs = 0.0f64;
     let mut slack_steps = 0usize;
@@ -1176,6 +1368,9 @@ fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> Lo
                 )
                 .unwrap();
             }
+            let z_now = max_z_rel_hub(&sim);
+            max_z = max_z.max(z_now);
+            z_end = z_now;
             energies.push(energy);
             cm_samples.push((cm_pos, cm_vel));
         }
@@ -1227,6 +1422,8 @@ fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> Lo
         cm_alt1_km: (cm1.norm() - R_EARTH) / 1000.0,
         slack_s: slack_steps as f64 * dt,
         e_p2p: if energies.len() > 1 { e_hi - e_lo } else { 0.0 },
+        max_z_m: max_z,
+        z_end_m: z_end,
         energies,
         cm_samples,
     }
@@ -1234,6 +1431,8 @@ fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> Lo
 
 fn run_lorentz_mode(i_ref: f64) {
     let t_start = std::time::Instant::now();
+    // `--kick-z`：t = 0 的零净动量法向速度冲击，本模式下也照常施加（默认 0 = 不动）
+    let kick_z = oop_arg("--kick-z", 0.0);
     // `--lorentz-current 0` 会让"三个电流"退化成同一档，直接拒绝
     let i = if i_ref.abs() > 1e-12 { i_ref } else { 1.0 };
 
@@ -1248,17 +1447,17 @@ fn run_lorentz_mode(i_ref: f64) {
     );
 
     println!(">>> 参考档 (无磁场 None), 300 s");
-    let none_run = run_lorentz(None, LORENTZ_SHORT_STEPS, None);
+    let none_run = run_lorentz(None, LORENTZ_SHORT_STEPS, None, kick_z);
     println!(">>> 0 A, 300 s");
-    let zero_run = run_lorentz(Some(0.0), LORENTZ_SHORT_STEPS, None);
+    let zero_run = run_lorentz(Some(0.0), LORENTZ_SHORT_STEPS, None, kick_z);
     println!(">>> {:+.1} A, 300 s（写 telemetry_lorentz.csv）", i);
-    let one_run = run_lorentz(Some(i), LORENTZ_SHORT_STEPS, Some("telemetry_lorentz.csv"));
+    let one_run = run_lorentz(Some(i), LORENTZ_SHORT_STEPS, Some("telemetry_lorentz.csv"), kick_z);
     println!(">>> {:+.1} A, 300 s（符号翻转对照）", -i);
-    let neg_run = run_lorentz(Some(-i), LORENTZ_SHORT_STEPS, None);
+    let neg_run = run_lorentz(Some(-i), LORENTZ_SHORT_STEPS, None, kick_z);
     println!(">>> 参考档 (无磁场 None), 25 000 s");
-    let none_long = run_lorentz(None, LORENTZ_LONG_STEPS, None);
+    let none_long = run_lorentz(None, LORENTZ_LONG_STEPS, None, kick_z);
     println!(">>> {:+.1} A, 25 000 s（长程）", i);
-    let long_run = run_lorentz(Some(i), LORENTZ_LONG_STEPS, None);
+    let long_run = run_lorentz(Some(i), LORENTZ_LONG_STEPS, None, kick_z);
 
     // 0 A vs 无磁场：逐位比对能量采样（"None 路径惰性"的直接证据）
     let n_cmp = none_run.energies.len();
@@ -1449,6 +1648,17 @@ fn run_lorentz_mode(i_ref: f64) {
         long_run.mismatch_net(),
         long_run.mismatch_net().abs() / (long_run.e1 - long_run.e0).abs().max(1e-30)
     );
+    // 3D 注入与面外观测量（本模式无控、无捕获、无抛载：唯一注入通道就是 t = 0 的法向冲击）
+    println!(
+        "3D 注入 [--lorentz]: kick_z = {:+.4} m/s（零净动量 ẑ 冲击, t = 0）, 捕获 dv = - , 抛载 dv = - , \
+         末态 max_z_m: {:+.1} A/300 s = {:.6} m, {:+.1} A/25 ks = {:.6} m（全程峰值 {:.4} m）",
+        kick_z,
+        one_run.current,
+        one_run.z_end_m,
+        long_run.current,
+        long_run.z_end_m,
+        long_run.max_z_m
+    );
     println!("遥测: telemetry_lorentz.csv ({:+.1} A, 300 s)", one_run.current);
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
@@ -1463,7 +1673,20 @@ fn main() {
     // 第四个实验模式：面外模态（RFC-0002 Phase B）。--oop-vz / --omega 只在这个模式里生效
     if std::env::args().any(|a| a == "--out-of-plane") {
         let run_control = std::env::args().any(|a| a == "--oop-control");
-        run_out_of_plane_mode(oop_arg("--oop-vz", 1.0), oop_arg("--omega", 0.015), run_control);
+        // `--kick-z` 和 `--out-of-plane` 的冲击是同一个零净动量法向冲击，两个都给会歧义：
+        // 明确说明，并以 `--kick-z` 为准（它才是"任何模式都能用"的那个开关）。
+        let vz = if has_arg("--kick-z") {
+            let k = oop_arg("--kick-z", 0.0);
+            println!(
+                "注意: 同时给了 --kick-z {:.3} m/s 与 --out-of-plane（其冲击幅度来自 --oop-vz {:.3} m/s）；两者是同一个零净动量法向冲击，按约定以 --kick-z 为准（--oop-vz 忽略）。",
+                k,
+                oop_arg("--oop-vz", 1.0)
+            );
+            k
+        } else {
+            oop_arg("--oop-vz", 1.0)
+        };
+        run_out_of_plane_mode(vz, oop_arg("--omega", 0.015), run_control);
         return;
     }
     // 第五个实验模式：电动力系绳（RFC-0002 Phase C）。--lorentz-current 只在这个模式里生效
@@ -1474,6 +1697,15 @@ fn main() {
     }
     let long_mode = std::env::args().any(|a| a == "--long");
     let suffix = if long_mode { "_long" } else { "" };
+    // 3D 注入开关（短程/长程模式）：默认全 0 ⇒ 与旧的纯平面场景逐位相同。
+    //   --capture-dz <m/s>  捕获速度差的 z 分量（x/y 仍是设计值 (-40, 30)）
+    //   --release-dz <m/s>  抛载速度差的 z 分量
+    //   --kick-z     <m/s>  t = 0 的零净动量法向速度冲击（任何模式都可给；见 apply_kick_z）
+    let inj = Injection {
+        capture_dv: Vec3::new(-40.0, 30.0, oop_arg("--capture-dz", 0.0)),
+        release_dv: Vec3::new(0.0, 0.0, oop_arg("--release-dz", 0.0)),
+        kick_z: oop_arg("--kick-z", 0.0),
+    };
     let (steps, secs) = if long_mode { (2_500_000, 25_000) } else { (30_000, 300) };
     println!(
         "运行模式: {} —— {} 步, 仿真时长 {:.0} s, 遥测 telemetry_*{}.csv",
@@ -1481,6 +1713,16 @@ fn main() {
         steps,
         secs as f64,
         suffix
+    );
+    println!(
+        "3D 注入: 捕获 dv = ({:+.1}, {:+.1}, {:+.3}) m/s, 抛载 dv = ({:+.1}, {:+.1}, {:+.3}) m/s, kick_z = {:+.3} m/s",
+        inj.capture_dv.x,
+        inj.capture_dv.y,
+        inj.capture_dv.z,
+        inj.release_dv.x,
+        inj.release_dv.y,
+        inj.release_dv.z,
+        inj.kick_z
     );
 
     run_experiment(
@@ -1490,6 +1732,7 @@ fn main() {
         false,
         &format!("telemetry_baseline{}.csv", suffix),
         long_mode,
+        inj,
     );
     run_experiment(
         "脊髓层无源阻尼 (Spinal ON)",
@@ -1498,6 +1741,7 @@ fn main() {
         false,
         &format!("telemetry_spinal{}.csv", suffix),
         long_mode,
+        inj,
     );
     run_experiment(
         "全分层控制 (Spinal + Cerebellum + Brain)",
@@ -1506,5 +1750,6 @@ fn main() {
         true,
         &format!("telemetry_full{}.csv", suffix),
         long_mode,
+        inj,
     );
 }

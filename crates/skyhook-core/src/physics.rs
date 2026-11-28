@@ -384,11 +384,27 @@ impl Skyhook {
         if dn < 1e-9 || rn < 1e-9 { 0.0 } else { d.dot(r) / (dn * rn) }
     }
 
-    /// tip-up 抛载：载荷带着末端的瞬时速度离开，剩余系绳速度连续、只少掉这部分质量。
-    /// 单边约束下，卸载波会向上游传播，末端张力阶跃下跌。
-    pub fn release_payload(&mut self, payload_mass: f64) {
+    /// tip-up 抛载：载荷带着 `v_tip + dv_error` 离开 —— `capture_payload` 的动量镜像。
+    ///
+    /// `dv_error` 是分离瞬间载荷相对末端的速度差（3D：现实里的抛载不会是理想对称的，
+    /// 法向/切向都会留残差）。动量守恒：
+    ///
+    /// ```text
+    /// m_tip·v_tip = m_rem·v_new + m_p·(v_tip + dv)
+    ///   ⇒  v_new = v_tip − (m_p / m_rem)·dv
+    /// ```
+    ///
+    /// 其中 `m_rem = max(m_tip − m_p, 1 kg)`（与旧版同样的 1 kg 下限）。这与捕获侧完全对称：
+    /// 捕获是 `v_new = (m_tip·v_tip + m_p·(v_tip + dv)) / (m_tip + m_p)`，抛载则因为质量转移
+    /// 方向相反，剩下的系绳被**反向**推一下，量级 `(m_p/m_rem)·|dv|`。
+    ///
+    /// `dv_error = 0` 时 `v_new = v_tip − 0 = v_tip`，逐位等于旧行为（剩下的系绳速度连续、
+    /// 只少掉这部分质量）；单边约束下卸载波仍会向上游传播，末端张力阶跃下跌。
+    pub fn release_payload(&mut self, payload_mass: f64, dv_error: Vec3) {
         let tip = self.mass.len() - 1;
-        self.mass[tip] = (self.mass[tip] - payload_mass).max(1.0);
+        let m_rem = (self.mass[tip] - payload_mass).max(1.0);
+        self.vel[tip] = self.vel[tip].sub(dv_error.scale(payload_mass / m_rem));
+        self.mass[tip] = m_rem;
     }
 
     /// 计算系统质心位置、速度、总机械能与总角动量（用于守恒校验与慢环观测）。
