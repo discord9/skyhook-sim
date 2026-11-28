@@ -1,0 +1,24 @@
+{
+  "csv_sha256": {
+    "telemetry_baseline.csv": "e54770b7318e323ec7e08e9f41093be67bbe4aef5940d997585f2d5475dd0ba5",
+    "telemetry_baseline_long.csv": "991601a1a0100263452b19a0b1bd5682a7f7b6a87be4c1e9c54ad06afe5b5382",
+    "telemetry_full.csv": "4fd426ddd4f1b0aab60a57e2b136ea363a62f81142ba86909a5cd781512fac5b",
+    "telemetry_full_long.csv": "e62404d8b466c52e34280e283a1a99b0980f76b39d029508b5deb3de4d9653c2",
+    "telemetry_rdv_off.csv": "e1aa7965b5090a0617a269682da2a5f04295a3f187e7f8d3a264a103f4d6f8bb",
+    "telemetry_rdv_on.csv": "1e9934439cc91b7478bc2212e6aae39a2a85415823a13a5c16a1bcc0389ab6e7",
+    "telemetry_spinal.csv": "2a8df4db8aa6f60bc68a25713d33dae7a3300ca005c8c52460bafba6b5ebaf17",
+    "telemetry_spinal_long.csv": "1d829ef51f7779282d340225596b6154125697b4e80d09610408f88b5c3ebb1d"
+  },
+  "note": "RFC-0002 2D \u56de\u5f52\u57fa\u7ebf\uff1aVec2\u2192Vec3 \u8fc1\u79fb\u524d\u540e\u5fc5\u987b\u9010\u4f4d\u4e00\u81f4",
+  "sweep": [
+    "RDV_SWEEP offset_deg=-30.0 a_m=-402.076 evals=4 phase_deg=-0.0579 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.816 winch_mps=0.1763 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=-20.0 a_m=-231.534 evals=3 phase_deg=-0.0098 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.240 winch_mps=0.1063 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=-15.0 a_m=-158.321 evals=3 phase_deg=-0.0050 miss_m=0.000 along_m=-0.000 radial_m=-0.000 dv_ms=0.695 winch_mps=0.0750 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=15.0 a_m=60.268 evals=2 phase_deg=-0.0296 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=0.956 winch_mps=0.0490 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=18.0 a_m=61.382 evals=2 phase_deg=-0.0439 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.368 winch_mps=0.0558 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=20.0 a_m=60.330 evals=2 phase_deg=-0.0547 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.678 winch_mps=0.0598 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=22.0 a_m=57.928 evals=2 phase_deg=-0.0663 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.012 winch_mps=0.0636 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=25.0 a_m=51.973 evals=2 phase_deg=-0.0845 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.549 winch_mps=0.0686 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=30.0 a_m=36.518 evals=2 phase_deg=-0.1150 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=3.504 winch_mps=0.0756 slack_s=0.00 captured=1"
+  ]
+}
