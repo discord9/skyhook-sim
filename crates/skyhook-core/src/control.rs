@@ -213,3 +213,200 @@ impl PhaseController {
         sim.rest_len[0] = (sim.rest_len[0] + self.rate * dt).clamp(lo, hi);
     }
 }
+
+// ============================================================================================
+// 面外（法向）通道 —— RFC-0002 §3 Phase B（`--out-of-plane`）
+// --------------------------------------------------------------------------------------------
+// 它**不是大脑层**：大脑层是轨道级慢环（0.01 Hz），只认识面内的 a 与 e。面外是另一个尺度，
+// 而且它自己就有两个模态，实测频率差 4 倍以上（刚体倾角 0.0150 rad/s = 自转频率，
+// 挠曲 0.0706 rad/s）。把这三个尺度塞进同一个增益里没有意义，所以这里单独一个通道：
+// 只在显式打开时接入，`enable = false` 时直接返回，与不存在的代码路径完全等价
+// （`off` 段与 `on` 段的唯一差别就是这个标志）。
+//
+// 为什么标度指数才是真检验（RFC-0002 §2「面外模态标度律」）：
+//   张紧系绳的回复力就是张力 T ∝ ω²，所以面外频率应当随 ω 线性走（周期上的指数 -1）。
+//   指数 ≈ 0 说明这个模态是重力驱动的（z 与力模型解耦，"假 3D"）；指数 ≈ -2 说明纯离心。
+//   ω/n ≈ 13 时重力梯度修正只有 O(n²/ω²) ≈ 0.6%，远小于离散误差，所以不要去匹配某个解析
+//   系数，只测指数。
+//
+// 观测量（定义见 `out_of_plane_state`；遥测列见 `--out-of-plane`）：
+//
+// **β 不是倾角。** β = asin(ê·ẑ)，ê = (r_tip - r_hub)/|r_tip - r_hub|，ẑ = 轨道面法向。
+// 设系绳相对轨道面倾斜 θ（倾斜方向在惯性系里不动），而系绳本身以 ω 自转，则倾斜方向相对
+// 系绳的方位角就是 ωt，于是
+//       β = asin(sin θ · sin ωt) ≈ θ · sin ωt，
+// 也就是 β 只是倾斜矢量在法向上的**投影**，它的权重按 sin ωt 变号 —— β 以 ω 振荡与动力学
+// 无关。实测 T_β = 418.95 s，而 2π/ω = 418.88 s（差 0.02%），正是这个投影的周期。
+// 所以 β 只当**记录通道**用，不当倾角、也不当控制量。
+//
+// 真正的倾角要看角动量矢量：`plane_tilt = acos(h_z/|h|)`（由 `Skyhook::diagnostics` 给出）。
+// 中心引力不产生绕地心的力矩，所以 h 的方向守恒，plane_tilt 全程应只有数值噪声量级——
+// 它回答的是"轨道面有没有被扰动"，而 β/flex 回答的是"系绳相对这个面怎么动"。
+//
+// flex_i = z_i - [z_hub + (s_i/L)(z_tip - z_hub)]，s_i = (r_i - r_0)·ê。
+// 扣掉过 hub 与 tip 的直线后剩下的**挠曲残差**：任意刚体倾斜下 flex ≡ 0，所以 flex 才是
+// 真正的面外弹性模态（张力弦波），频率远高于 ω（实测 88.98 s vs 418.9 s）。
+// β 与 flex 必须分开看：原始 β 信号被 ω 分量主导，挠曲模态藏在里面。
+// ============================================================================================
+
+/// 面外状态（法向通道的输入，也是遥测的观测定义）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OutOfPlaneState {
+    pub beta: f64,      // 倾斜的法向投影 (rad)，asin(ê·ẑ)；= θ sin ωt，**不是**倾角本身
+    pub beta_dot: f64,  // dβ/dt (rad/s)，解析式 (ê̇·ẑ)/sqrt(1-(ê·ẑ)²)；仅供记录
+    pub tip_z: f64,     // 末端的法向偏移 (m)，相对过质心的轨道面
+    pub flex_mid: f64,  // 中间节点的挠曲残差 (m)
+    pub flex_rms: f64,  // 全部节点 flex_i 的 RMS (m)
+    pub s_mid: f64,     // 中间节点到主站的弧长 (m)，挠曲角 = flex_mid / s_mid
+    pub arm: f64,       // hub-tip 距离 (m)：力偶的力臂，力 = 力矩 / arm
+    pub inertia: f64,   // I = Σ m_i ρ_i² (kg·m²)，ρ_i = 质心距离在轨道面内的投影
+}
+
+/// 轨道面法向：平面平衡态下总角动量逐位等于 `(0, 0, h)`，所以这里就是 +ẑ
+/// （`--out-of-plane` 的 `beta` 定义里写死的 ẑ 与此一致）。
+const ORBIT_NORMAL: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+/// 读取面外观测量：倾斜的法向投影 β（记录用）、挠曲残差 flex（判据用）、面内惯量 I。
+///
+/// `flex` 的参考直线取过 hub 与 tip 的那条（即用同一套坐标原点的 z_hub、z_tip 插值），
+/// 因此它对"把法向坐标零点取在哪"是不变的，并且对任意刚体倾角恒等于 0。
+pub fn out_of_plane_state(sim: &Skyhook) -> OutOfPlaneState {
+    let n = sim.rel_pos.len();
+    let tip = n - 1;
+    let mut st = OutOfPlaneState::default();
+
+    // ê（hub -> tip）与 L
+    let d = sim.rel_pos[tip].sub(sim.rel_pos[0]);
+    let len = d.norm().max(1e-9);
+    let e = d.scale(1.0 / len);
+
+    let sines = e.dot(ORBIT_NORMAL).clamp(-1.0, 1.0);
+    st.beta = sines.asin();
+    // β̇ = d/dt asin(ê·ẑ) = (ê̇·ẑ)/sqrt(1-(ê·ẑ)²)，ê̇ = [(v_tip - v_hub) 去掉沿 ê 分量] / L
+    let dv = sim.vel[tip].sub(sim.vel[0]);
+    let e_dot = dv.sub(e.scale(dv.dot(e))).scale(1.0 / len);
+    let cosb = (1.0 - sines * sines).max(1e-12).sqrt();
+    st.beta_dot = e_dot.dot(ORBIT_NORMAL) / cosb;
+
+    // 质心（相对浮动原点）与面内惯量 I = Σ m ρ²，ρ 是质心距离在轨道面内的投影
+    let m_tot: f64 = sim.mass.iter().sum();
+    let mut cm = Vec3::default();
+    for i in 0..n {
+        cm = cm.add(sim.rel_pos[i].scale(sim.mass[i]));
+    }
+    cm = cm.scale(1.0 / m_tot);
+    for i in 0..n {
+        let r = sim.rel_pos[i].sub(cm);
+        st.inertia += sim.mass[i] * (r.x * r.x + r.y * r.y);
+    }
+
+    // 法向坐标 z_i（相对过质心的轨道面）与沿系绳弧长 s_i（相对 hub）
+    let mut z = vec![0.0; n];
+    let mut s = vec![0.0; n];
+    for i in 0..n {
+        z[i] = sim.rel_pos[i].sub(cm).dot(ORBIT_NORMAL);
+        s[i] = sim.rel_pos[i].sub(sim.rel_pos[0]).dot(e);
+    }
+    st.tip_z = z[tip];
+    st.s_mid = s[n / 2];
+    st.arm = len;
+
+    // 扣掉过 hub 与 tip 的直线，剩下的才是挠曲残差
+    let s_tip = s[tip].max(1e-9);
+    let mut sum2 = 0.0;
+    for i in 0..n {
+        let chord = z[0] + (s[i] / s_tip) * (z[tip] - z[0]);
+        let f = z[i] - chord;
+        if i == n / 2 {
+            st.flex_mid = f;
+        }
+        sum2 += f * f;
+    }
+    st.flex_rms = (sum2 / n as f64).sqrt();
+    st
+}
+
+/// 面外（法向）通道：**独立于分层控制器**的 PD 力偶
+///
+/// 控制律（RFC-0002 §3 Phase B）：`τ = -(I w_add²) θ - (2 ζ I w_add) θ̇`，每端力 `F = τ / L`，
+/// 限幅 `|F| ≤ F_MAX`。其中
+/// - `θ` 是挠曲模态的等效角：取**中间节点的挠曲残差**除以它到主站的弧长（`θ = flex_mid / s_mid`）。
+///   `flex_rms` 非负、无法定方向，所以误差信号必须取有符号量；这里选的是中间节点残差。
+/// - `θ̇` 由相邻两步的差分给出（`dt` 是物理步长）。
+/// - `I = Σ m_i ρ_i²` 由实时质量分布算出（ρ 是质心距离在轨道面内的投影）。
+/// - `w_add = 0.5 ω_n`，`ω_n` 是同一次运行里 `off` 段**实测**的面外频率（先跑 off，把实测值
+///   喂给 on；不拿解析值当输入）——这里自标定，不做任何手调。
+/// - `1 / L`：`I w² θ` 的量纲是力矩 [N·m]，力偶的力臂是 hub-tip 距离 L，所以每端的力是 τ/L。
+///   缺了这个 1/L 相当于把增益放大 L ≈ 1e5 倍，环永远顶在 ±500 N 上（实测：β 从 0.03 deg
+///   冲到 80 deg、主站张力 32 MN、松弛 22 ks）。
+///
+/// 施加方式是**纯力偶**：主站 +F ẑ、末端 -F ẑ，净力为零，质心轨道不受力。
+///
+/// 实测（`--out-of-plane`，vz = 1 m/s，25 ks）——这个通道**不能把挠曲压住**，原因是被控对象
+/// 本身对稳态横向端力不稳定：
+/// * 恒定 1 N 力偶（不闭环）→ β 从 0 涨到 -45° @ 5 ks、-62° @ 25 ks，主站张力 227 kN → 3 MN；
+///   恒定 50 N 时 100 s 就到 -50°。即"惯性系里恒定的横向端力"在这套系绳上是发散的
+///   （倾角模态周期 = 2π/ω，与自转同频 → 任何直流分量都在泵它）。
+/// * 没有阈值，只有"力越大越快"：把限幅 500 N 依次改成 1e-6 / 1e-3 / 0.1 N，
+///   flex 峰（后半段/前半段）依次是 10.23/10.22 m（1.000，等于无控）、53.8/31.9 m（1.684）、
+///   4337/2147 m（2.020）。即千分之一牛顿的**稳态**力偶在 25 ks 里已经把模态泵起来了。
+/// * 力偶对两个模态的**广义力符号相反**：F > 0 让 flex_mid 变正、让 β 变负。因此任何标量
+///   反馈压住一个就必然反阻尼另一个；实测该律（以及翻转符号、P/D 单用、降增益 1e3、
+///   加 5~20 s 低通）共 12 组参数**全部发散**：β 74~88°、主站张力 0.5~45 MN、松弛 0.8~22 ks。
+/// * 机制：倾角模态的周期实测 418.95 s = 2π/ω（相对 2π/ω 只有 0.02% 偏差），即它与自转
+///   **同频**；而这里施加的是"惯性系里恒定的横向力偶"，在系绳随体系里就是一个以 ω 转动的
+///   载荷 → 正好共振，所以直流分量再多也泵得起来。要真正压住挠曲，需要两个独立执行器，
+///   或者一个不落在 ω 上的执行机构；这超出 Phase B 的 hub/tip 力偶。
+/// 结论：hub/tip 力偶在"倾角 + 挠曲"这对模态上是一个单输入双模态执行器，本场景下无法只压
+/// 挠曲；要真正做面外阻尼，需要两个独立执行器（或一个直接对倾角工作的机构），这超出 Phase B。
+#[derive(Clone)]
+pub struct NormalChannel {
+    pub enable: bool,
+    pub f_max: f64, // 力偶单侧限幅 (N)
+    pub zeta: f64,  // 阻尼比
+    pub w_add: f64, // 附加刚度/阻尼的频率 (rad/s) = 0.5 * 实测 ω_n
+    pub f_cmd: f64, // 状态：最近一次下发的法向力 (N, 带符号)
+    flex_prev: Option<f64>, // 状态：上一步的 flex_mid，用于差分求 θ̇
+}
+
+impl NormalChannel {
+    pub fn new(w_add: f64) -> Self {
+        Self {
+            enable: true,
+            f_max: 500.0,
+            zeta: 0.7,
+            w_add,
+            f_cmd: 0.0,
+            flex_prev: None,
+        }
+    }
+
+    /// 每个物理步调用一次。`enable = false` 时直接返回（off 段与不存在等价）。
+    pub fn update(&mut self, sim: &mut Skyhook, dt: f64) {
+        if !self.enable {
+            self.f_cmd = 0.0;
+            return;
+        }
+        let st = out_of_plane_state(sim);
+        let s_mid = st.s_mid.max(1.0);
+        let theta = st.flex_mid / s_mid;
+        let theta_dot = match self.flex_prev {
+            Some(prev) => (st.flex_mid - prev) / (dt * s_mid),
+            None => 0.0,
+        };
+        self.flex_prev = Some(st.flex_mid);
+
+        let tau = -(st.inertia * self.w_add * self.w_add) * theta
+            - (2.0 * self.zeta * st.inertia * self.w_add) * theta_dot;
+        let f = (tau / st.arm.max(1.0)).clamp(-self.f_max, self.f_max);
+        self.f_cmd = f;
+
+        // 纯力偶：主站 +F ẑ、末端 -F ẑ（净力为零，质心不受力）。
+        // 力矩：τ = (r_hub-r_cm)×(+F ẑ) + (r_tip-r_cm)×(-F ẑ) = -L F (ê×ẑ) = +L F ŷ (ê≈x̂)。
+        // 由 fleẍ_mid ≈ -[(1-s_mid/L) a_hub + (s_mid/L) a_tip] = +F(1/2)(1/m_tip - 1/m_hub) > 0
+        // 可知 F > 0 把 flex_mid 往正方向推，与 PD 的负号合成负反馈；同一力矩对 β 的符号相反。
+        let f_vec = Vec3::new(0.0, 0.0, f);
+        sim.hub_thrust = sim.hub_thrust.add(f_vec);
+        sim.tip_thrust = sim.tip_thrust.sub(f_vec);
+    }
+}
