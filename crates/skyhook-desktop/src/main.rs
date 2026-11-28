@@ -35,10 +35,30 @@ const OOP_KICK_VZ: f64 = 1.0;
 const OOP_EXAG: f64 = 20_000.0;
 /// 100 km 系绳在轨道比例尺上只有 ~6 px，给一个最小可见长度（沿用 2D 版的做法）。
 const MIN_TETHER_PX: f32 = 14.0;
-/// 共转视口**下条**（面外 z）的纵向夸张。横向比例尺是 (宽−40)/100 km ≈ 3.9e-3 px/m，
-/// 再乘 400 ⇒ 1.55 px/m：Phase B 实测的 max|z| = 42.3 m 画出来 ≈ ±66 px，
-/// 约占条带高度（~215 px）的 60%——面外模态在下条上是一眼可见的波形，不是一条噪声线。
-const Z_STRIP_EXAG: f32 = 400.0;
+/// 共转 3D 视口的两个**非几何轴**夸张因子（只有画出来的长度被放大，数字永远是真实米数）。
+/// 固定常数、**不随数据自动量程**（否则波形会随帧跳动）：
+///   Y 面内弯曲 ×300 —— 实测 max|y| ≈ 117 m ⇒ 画幅 35 km，约 1/3 根弦；
+///   Z 面外     ×2000 —— 实测 max|z| = 42.3 m ⇒ 画幅 85 km，与弦同量级，摆动一眼可见。
+const Y_EXAG: f64 = 300.0;
+const Z_EXAG: f64 = 2000.0;
+/// 共转 3D 视口的默认相机；轴长（真实米数）印在轴的标签上
+const TYAW_DEFAULT: f64 = 45.0 * std::f64::consts::PI / 180.0;
+/// 45° 等轴测的标准俯角：atan(1/√2) = 35.264°
+const TPITCH_DEFAULT: f64 = 0.6154797086703873;
+/// 名义峰值偏离（实测 max|y| ≈ 117 m、max|z| = 42.3 m，留一点余量）：只用来定画幅比例尺，
+/// 是常数 ⇒ 永不随帧缩放；画幅足以容下整段运行的摆动，不会把带子/茎画出面板。
+const NOM_Y_M: f64 = 150.0;
+const NOM_Z_M: f64 = 45.0;
+/// 频谱：中点节点的弦去趋势面外挠曲 `flex_mid`（RFC-0002 §3 Phase B 的定义），
+/// **每 100 个物理步（= 1.0 s 仿真时间）采一个点**，与倍速/帧率无关。
+/// 4096 点 ⇒ 0.244 mHz 分辨率、0 … 500 mHz 量程（Nyquist = 0.5 Hz）。
+const FFT_N: usize = 4096;
+/// eframe Storage 里存面板开关掩码的键
+const SHOW_KEY: &str = "skyhook.panels";
+const FFT_EVERY: usize = 100;
+/// 已知的两个频率（Phase B 实测）：自转 2π/ω 与面外挠曲模态
+const F_ROT_MHZ: f64 = 2.39;
+const F_FLEX_MHZ: f64 = 11.2;
 /// 宏观视口默认视角：yaw 绕 ẑ、pitch 把轨道面倾出屏幕（40° ⇒ 正弦 0.64 的 z 可见度）。
 const YAW_DEFAULT: f64 = 25.0 * std::f64::consts::PI / 180.0;
 const PITCH_DEFAULT: f64 = 40.0 * std::f64::consts::PI / 180.0;
@@ -82,6 +102,129 @@ struct Snap {
     tip_mass: f64,
 }
 
+/// 迭代 radix-2 Cooley–Tukey（就地）。没有依赖，4096 点只要 ~50k 次运算。
+fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let ang = -2.0 * std::f64::consts::PI / len as f64;
+        let (wr, wi) = (ang.cos(), ang.sin());
+        let mut i = 0usize;
+        while i < n {
+            let (mut cr, mut ci) = (1.0f64, 0.0f64);
+            for k in 0..len / 2 {
+                let (ur, ui) = (re[i + k], im[i + k]);
+                let (xr, xi) = (re[i + k + len / 2], im[i + k + len / 2]);
+                let (vr, vi) = (xr * cr - xi * ci, xr * ci + xi * cr);
+                re[i + k] = ur + vr;
+                im[i + k] = ui + vi;
+                re[i + k + len / 2] = ur - vr;
+                im[i + k + len / 2] = ui - vi;
+                let ncr = cr * wr - ci * wi;
+                ci = cr * wi + ci * wr;
+                cr = ncr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// 中点挠曲的环形缓冲 + 频谱。采样在物理步里做（1 Hz），FFT 只在缓冲前进过之后重算。
+struct Spectrum {
+    buf: Vec<f32>,
+    pos: usize,
+    filled: usize,
+    dirty: bool,
+    /// 归一化幅度谱，0..=N/2（峰值 = 1.0）
+    mag: Vec<f32>,
+    /// 原始峰值幅度（米）
+    amp_m: f64,
+    /// 前两个峰：(mHz, 周期 s)
+    peaks: [(f64, f64); 2],
+    /// 信号自身的历史最大 |flex|（米）：用来判断面外到底受没受激
+    max_abs: f64,
+}
+
+impl Spectrum {
+    fn new() -> Self {
+        Self {
+            buf: vec![0.0; FFT_N],
+            pos: 0,
+            filled: 0,
+            dirty: false,
+            mag: vec![0.0; FFT_N / 2 + 1],
+            amp_m: 0.0,
+            peaks: [(0.0, 0.0); 2],
+            max_abs: 0.0,
+        }
+    }
+
+    fn push(&mut self, v: f32) {
+        self.buf[self.pos] = v;
+        self.pos = (self.pos + 1) % FFT_N;
+        self.filled = (self.filled + 1).min(FFT_N);
+        self.dirty = true;
+        self.max_abs = self.max_abs.max(v.abs() as f64);
+    }
+
+    fn recompute(&mut self) {
+        let n = FFT_N;
+        let mut re = vec![0.0f64; n];
+        let mut im = vec![0.0f64; n];
+        let filled = self.filled.max(2);
+        let start = (self.pos + n - filled) % n;
+        for i in 0..filled {
+            let v = self.buf[(start + i) % n] as f64;
+            // Hann 窗
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (filled - 1) as f64).cos();
+            re[i] = v * w;
+        }
+        fft_radix2(&mut re, &mut im);
+        let raw: Vec<f64> = (0..=n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).collect();
+        let peak = raw.iter().cloned().fold(0.0f64, f64::max).max(1e-15);
+        for (k, m) in raw.iter().enumerate() {
+            self.mag[k] = (*m / peak) as f32;
+        }
+        // Hann 窗下纯正弦的峰幅 ≈ A·N/4
+        self.amp_m = 4.0 * peak / n as f64;
+        // 前两个峰：忽略 DC（bin 0..2），只取局部极大，且两个峰至少隔 3 个 bin
+        let mut cand: Vec<(f64, usize)> = (2..self.mag.len() - 1)
+            .filter(|&k| self.mag[k] >= self.mag[k - 1] && self.mag[k] >= self.mag[k + 1])
+            .map(|k| (self.mag[k] as f64, k))
+            .collect();
+        cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let bin_hz = 1.0 / (FFT_N as f64); // 1 s 采样
+        let mut chosen: Vec<usize> = Vec::new();
+        for (_, k) in cand {
+            if chosen.iter().all(|&c| c.abs_diff(k) > 3) {
+                chosen.push(k);
+                if chosen.len() == 2 {
+                    break;
+                }
+            }
+        }
+        for (slot, k) in self.peaks.iter_mut().zip(chosen.iter()) {
+            let f_hz = *k as f64 * bin_hz;
+            *slot = (f_hz * 1e3, if f_hz > 0.0 { 1.0 / f_hz } else { 0.0 });
+        }
+        self.dirty = false;
+    }
+}
+
 struct Sim {
     sk: Skyhook,
     ctrl: HierarchicalController,
@@ -93,25 +236,45 @@ struct Sim {
     mode: Mode,
     /// 面外场景开关（RFC-0002 §3 Phase B）；默认关闭 ⇒ z ≡ 0，物理与以前逐位一致
     oop: bool,
+    /// 裸系绳（Phase B 的原配置）：不自动捕获载荷、三层控制器全关，只打 t = 0 的法向冲量
+    bare: bool,
     /// 本次运行里 `max|z|`（节点相对主站的面外位移峰值，米）：selftest 用它断言
     max_abs_z: f64,
+    /// 物理步计数：频谱按"每 100 步（1 s 仿真时间）"采样，与帧率/倍速无关
+    steps: usize,
+    /// 中点挠曲的频谱（Phase B 的 flex_mid）
+    spec: Spectrum,
 }
 
 impl Sim {
-    fn new(mode: Mode, oop: bool) -> Self {
+    fn new(mode: Mode, oop: bool, bare: bool) -> Self {
         let cfg = SkyhookConfig::default();
         let seg = cfg.total_len / cfg.n_segments as f64;
         let sk = Skyhook::new(&cfg);
         let (cm0, _, _, _) = sk.diagnostics();
         let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg);
-        ctrl.enable_spinal = true;
-        ctrl.enable_cerebellum = true;
-        ctrl.enable_brain = true;
+        ctrl.enable_spinal = !bare;
+        ctrl.enable_cerebellum = !bare;
+        ctrl.enable_brain = !bare;
         ctrl.t_nom = sk.t_nominal;
         ctrl.l0_ref = sk.rest_len[0];
-        let mut sim =
-            Self { sk, ctrl, t: 0.0, captured: false, released: false, payload: 0.0, auto_capture: true, mode, oop, max_abs_z: 0.0 };
-        if oop {
+        let mut sim = Self {
+            sk,
+            ctrl,
+            t: 0.0,
+            captured: false,
+            released: false,
+            payload: 0.0,
+            auto_capture: !bare,
+            mode,
+            oop,
+            bare,
+            max_abs_z: 0.0,
+            steps: 0,
+            spec: Spectrum::new(),
+        };
+        // `--oop` 或 `--bare` 都注入 Phase B 的零净动量法向冲量（bare 就是 Phase B 的完整配置）
+        if oop || bare {
             sim.kick_out_of_plane();
         }
         sim
@@ -142,7 +305,7 @@ impl Sim {
             self.payload += 2000.0;
         }
         if self.mode == Mode::Long && !self.released && self.t >= RELEASE_T {
-            self.sk.release_payload(2000.0);
+            self.sk.release_payload(2000.0, Vec3::default()); // 无分离残差 = 旧行为
             self.released = true;
             self.payload = (self.payload - 2000.0).max(0.0);
         }
@@ -155,12 +318,47 @@ impl Sim {
         }
         self.sk.step(DT);
         self.t += DT;
+        self.steps += 1;
         for q in &self.sk.rel_pos {
             let az = q.z.abs();
             if az > self.max_abs_z {
                 self.max_abs_z = az;
             }
         }
+        // 频谱采样必须在这里（物理步循环内）：每 100 步 = 1.0 s 仿真时间一个样本，
+        // 与倍速/帧率无关——按帧采样会因为 20× 倍速而混叠。
+        if self.steps % FFT_EVERY == 0 {
+            self.sample_flex_mid();
+        }
+    }
+
+    /// RFC-0002 §3 Phase B 的 `flex_rms`（与 CLI 遥测同一列）：逐节点相对 hub→tip 弦线的面外残差取 RMS
+    ///   flex_i = z_i − [z_0 + (s_i/s_tip)(z_tip − z_0)]
+    /// 刚体倾斜下逐位为 0（所以它真的是弹性模态，不是整体摆动），且是**有符号**的标量，
+    /// 不会像取模那样把 ω 折叠成 2ω。
+    fn sample_flex_mid(&mut self) {
+        let n = self.sk.rel_pos.len();
+        let hub = self.sk.rel_pos[0];
+        let tip = self.sk.rel_pos[n - 1];
+        let chord = tip.sub(hub);
+        let len = chord.norm();
+        if !(len > 1.0) {
+            return;
+        }
+        let e = chord.scale(1.0 / len);
+        let z0 = hub.z;
+        let zt = tip.z;
+        // 与 CLI 遥测的 flex_rms 列逐位同构：逐节点去弦后取 RMS（非负 ⇒ 它的基频就是模态的
+        // 一倍频，这正是 Phase B 报 88.98 s、审阅用 telemetry_oop.csv 复算 11.23 mHz 的那个量）
+        let mut sum2 = 0.0;
+        for i in 0..n {
+            let s_i = self.sk.rel_pos[i].sub(hub).dot(e);
+            let f = (s_i / len).clamp(0.0, 1.0);
+            let flex = self.sk.rel_pos[i].z - (z0 + f * (zt - z0));
+            sum2 += flex * flex;
+        }
+        self.spec.push((sum2 / n as f64).sqrt() as f32);
+
     }
 
     fn snap(&self) -> Snap {
@@ -204,8 +402,14 @@ impl Sim {
     }
 
     fn reset(&mut self) {
-        let (mode, oop) = (self.mode, self.oop);
-        *self = Sim::new(mode, oop); // t = 0 重建：`--oop` 的冲量因此永远打在 t = 0
+        let (mode, oop, bare) = (self.mode, self.oop, self.bare);
+        *self = Sim::new(mode, oop, bare); // t = 0 重建：冲量因此永远打在 t = 0
+    }
+
+    /// 切换"裸系绳"（Phase B 原配置）：同样重置到 t = 0。
+    fn set_bare(&mut self, on: bool) {
+        self.bare = on;
+        self.reset();
     }
 
     /// 切换面外场景：直接重置到 t = 0（而不是半路插一个冲量），
@@ -239,6 +443,24 @@ fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
     None
 }
 
+/// 正交投影的公共实现（宏观视口与共转 3D 视口共用同一套公式）：
+///   u = x·cosψ − y·sinψ,  v = x·sinψ + y·cosψ
+///   屏幕 = c + scale·( u , −(v·cosθ + z·sinθ) )      （egui 的 y 向下，所以取负）
+fn ortho(yaw: f64, pitch: f64, r: Vec3, scale: f64, c: egui::Pos2) -> egui::Pos2 {
+    let (syaw, cyaw) = yaw.sin_cos();
+    let (spit, cpit) = pitch.sin_cos();
+    let u = r.x * cyaw - r.y * syaw;
+    let v = r.x * syaw + r.y * cyaw;
+    egui::pos2(c.x + (u * scale) as f32, c.y - ((v * cpit + r.z * spit) * scale) as f32)
+}
+
+/// 同一次旋转下的视线深度（正 = 离观察者更远）。
+fn ortho_depth(yaw: f64, pitch: f64, r: Vec3) -> f64 {
+    let (syaw, cyaw) = yaw.sin_cos();
+    let (spit, cpit) = pitch.sin_cos();
+    -spit * (r.x * syaw + r.y * cyaw) + cpit * r.z
+}
+
 struct App {
     sim: Sim,
     paused: bool,
@@ -255,13 +477,41 @@ struct App {
     /// 宏观视口的 3D 视角（弧度）：主键拖拽改这两个数，别的一概不碰
     yaw: f64,
     pitch: f64,
+    /// 共转 3D 视口的视角（弧度）：主键拖拽改，双击复位到默认
+    tyaw: f64,
+    tpitch: f64,
+    /// 四个示波器面板的开关（关掉的可以在「视图」菜单里重开；窗口位置由 egui 自己记）
+    p_t_hub: bool,
+    p_l0: bool,
+    p_e: bool,
+    p_spec: bool,
+    /// 四个面板是否已经放过默认位置（只放一次，之后交给 egui/用户）
+    placed: [bool; 4],
+    /// 上一帧的屏幕尺寸：尺寸一变就重新摆一次面板
+    last_screen: egui::Vec2,
+    /// 三视口占的那块矩形（点）：示波器窗口默认平铺在它下面的空档里
+    view_area: egui::Rect,
+    /// 上一帧各面板是否可见（用于"从关闭变打开 ⇒ 回默认格子"）
+    prev_show: [bool; 4],
+    /// 上一帧各面板的实际矩形（自检/调试用）
+    last_rects: [egui::Rect; 4],
+    /// 启动/重置后的"稳定期"帧数：这期间每帧都重新摆面板，窗口尺寸settle后交给用户
+    settle: u32,
+    /// 本次重摆是否已经清过 egui 的窗口记忆
+    areas_reset: bool,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, mode: Mode, oop: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mode: Mode, oop: bool, bare: bool) -> Self {
         install_cjk_font(&cc.egui_ctx);
+        // 面板开关跨启动保留：eframe 的 Storage 存一个 4 字符掩码，不用引入 serde
+        let mask = cc
+            .storage
+            .and_then(|st| st.get_string(SHOW_KEY))
+            .unwrap_or_else(|| "1111".to_string());
+        let bit = |i: usize| mask.as_bytes().get(i).map(|b| *b == b'1').unwrap_or(true);
         Self {
-            sim: Sim::new(mode, oop),
+            sim: Sim::new(mode, oop, bare),
             paused: false,
             speed: 20.0,
             hist: Vec::new(),
@@ -273,6 +523,19 @@ impl App {
             shot_frames: 30,
             yaw: YAW_DEFAULT,
             pitch: PITCH_DEFAULT,
+            tyaw: TYAW_DEFAULT,
+            tpitch: TPITCH_DEFAULT,
+            p_t_hub: bit(0),
+            p_l0: bit(1),
+            p_e: bit(2),
+            p_spec: bit(3),
+            placed: [true; 4],
+            last_screen: egui::Vec2::ZERO,
+            view_area: egui::Rect::NOTHING,
+            prev_show: [true; 4],
+            last_rects: [egui::Rect::NOTHING; 4],
+            settle: 150,
+            areas_reset: false,
         }
     }
 
@@ -313,13 +576,13 @@ impl App {
                 self.flash_t = self.sim.t;
             }
             if ui.button("抛载 2 t").clicked() {
-                self.sim.sk.release_payload(2000.0);
+                self.sim.sk.release_payload(2000.0, Vec3::default()); // 无分离残差 = 旧行为
                 self.sim.released = true;
                 self.sim.payload = (self.sim.payload - 2000.0).max(0.0);
                 self.flash_t = self.sim.t;
             }
             if ui.button("抛载 5 t（看松弛）").clicked() {
-                self.sim.sk.release_payload(5000.0);
+                self.sim.sk.release_payload(5000.0, Vec3::default());
                 self.sim.released = true;
                 self.flash_t = self.sim.t;
             }
@@ -331,6 +594,12 @@ impl App {
             let mut oop = self.sim.oop;
             if ui.checkbox(&mut oop, "面外模态 --oop").changed() {
                 self.sim.set_oop(oop);
+                self.hist.clear();
+            }
+            // 裸系绳 = Phase B 的原配置：不捕获载荷、控制器全关（频谱里应看到 89 s 的模态）
+            let mut bare = self.sim.bare;
+            if ui.checkbox(&mut bare, "裸系绳 --bare").changed() {
+                self.sim.set_bare(bare);
                 self.hist.clear();
             }
             if ui.button("重置").clicked() {
@@ -347,6 +616,31 @@ impl App {
                 self.sim.reset();
                 self.hist.clear();
             }
+            ui.separator();
+            // 关掉的示波器面板从这里重开（窗口右上角的 × 关掉它们）
+            ui.menu_button("视图", |ui| {
+                ui.checkbox(&mut self.p_t_hub, "T_hub（主站张力）");
+                ui.checkbox(&mut self.p_l0, "L0（绞盘原长）");
+                ui.checkbox(&mut self.p_e, "e（偏心率）");
+                ui.checkbox(&mut self.p_spec, "频谱（flex_rms）");
+                ui.separator();
+                if ui.button("重置布局").clicked() {
+                    // 打开全部 + 强制回到默认平铺（找不到窗口时的逃生口）
+                    self.p_t_hub = true;
+                    self.p_l0 = true;
+                    self.p_e = true;
+                    self.p_spec = true;
+                    self.placed = [true; 4];
+                    self.settle = 150;
+                    self.areas_reset = false;
+                }
+                if ui.button("全部打开").clicked() {
+                    self.p_t_hub = true;
+                    self.p_l0 = true;
+                    self.p_e = true;
+                    self.p_spec = true;
+                }
+            });
         });
 
         ui.separator();
@@ -379,10 +673,10 @@ impl App {
 
         // 三视口 + 示波器：直接按像素算矩形，不走 Frame::group（它的边距会把第三块挤出窗口）
         let area = ui.available_rect_before_wrap();
+        self.view_area = area;
         let gap = 8.0;
         let w3 = ((area.width() - 2.0 * gap) / 3.0).floor();
         let h_views = (area.height() * 0.62).floor();
-        let h_charts = area.height() - h_views - gap;
         // 面外夸张因子与视角都印在标题里：看图的人必须能一眼看出"哪些是放大的"
         let titles = [
             format!(
@@ -391,7 +685,7 @@ impl App {
                 self.pitch.to_degrees(),
                 OOP_EXAG
             ),
-            format!("共转系绳（上：面内 ×50 · 下：面外 z ×{:.0}）", Z_STRIP_EXAG),
+            format!("共转系绳 · 3D 轴测（Y 面内 ×{:.0} · Z 面外 ×{:.0}）", Y_EXAG, Z_EXAG),
             "末端 2 km（网格 100 m）".to_string(),
         ];
         for i in 0..3usize {
@@ -411,17 +705,135 @@ impl App {
                 _ => self.draw_scope(ui, inner, &snap),
             }
         }
-        let cr = egui::Rect::from_min_size(
-            egui::pos2(area.left(), area.top() + h_views + gap),
-            egui::vec2(area.width(), h_charts),
-        );
-        let p = ui.painter_at(cr);
-        p.rect_filled(cr, 3.0, egui::Color32::from_rgb(10, 14, 24));
-        p.rect_stroke(cr, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 56, 80)));
-        p.text(cr.left_top() + egui::vec2(8.0, 5.0), egui::Align2::LEFT_TOP, "示波器：T_hub / L0 / e",
-               egui::FontId::proportional(12.0), egui::Color32::from_rgb(150, 175, 210));
-        self.draw_charts(ui, egui::Rect::from_min_max(cr.min + egui::vec2(4.0, 22.0), cr.max - egui::vec2(4.0, 4.0)));
         ui.allocate_space(area.size());
+
+    }
+
+
+    /// 四个可拖动 / 可缩放 / 可关闭的示波器窗口。
+    /// **默认布局**：按当前窗口尺寸把四块平铺在底部空档里（宽度 ≈ (可用−3·gap)/4，高度固定），
+    /// 全部在屏内、互不重叠、不压住三视口；太窄就退成 2×2，再窄就继续缩，绝不溢出。
+    /// 位置只在首次出现 / 窗口尺寸变化 / 点了「重置布局」/ 面板从关闭变打开时才重置，之后归用户。
+    fn show_panels(&mut self, ctx: &egui::Context) {
+        let snap = self.sim.snap();
+        // 宽/底用 ctx.screen_rect()（每帧可靠更新）；视口高度用 central panel 记下的那块（点）
+        let screen = ctx.screen_rect();
+        if !screen.is_positive() {
+            return;
+        }
+        let area = egui::Rect::from_min_max(
+            egui::pos2(screen.left() + 8.0, self.view_area.top().max(screen.top() + 60.0)),
+            egui::pos2(screen.right() - 8.0, screen.bottom()),
+        );
+        let gap = 8.0;
+        let h_views = (area.height() * 0.62).floor();
+        let band_top = area.top() + h_views + gap;
+        let band_h = (area.height() - h_views - gap).max(80.0);
+        // 默认平铺：优先底部一行四块；宽度不够就 2×2；两种都必须完整塞进底部空档（不压三视口）。
+        // 位置用"槽位"算（含窗口外框 ~10 px），不做反馈式测量——那样会在两帧之间来回抖。
+        const CHROME: f32 = 10.0;
+        const TITLE: f32 = 54.0; // 标题栏 + 内边距的实测高度
+        let avail_w = area.width() - gap;
+        let pw_a = ((avail_w - 5.0 * gap - 4.0 * CHROME) / 4.0).max(60.0);
+        let ph_a = (band_h - 2.0 * gap - TITLE).max(8.0);
+        // 窗口外框有 ~510 px 的最小宽度（标题栏 + 内容），所以窄窗口先试 2×2，再窄就一列四行：
+        // 宁可把面板压扁，也不许互相压住或跑出窗口。
+        let pw_b = ((avail_w - 3.0 * gap - 2.0 * CHROME) / 2.0).max(60.0);
+        let ph_b = ((band_h - 3.0 * gap) / 2.0 - TITLE).max(2.0);
+        let pw_c = (avail_w - 2.0 * gap - CHROME).max(60.0);
+        let ph_c = ((band_h - 5.0 * gap) / 4.0 - TITLE).max(2.0);
+        let (cols, pw, ph) = if pw_a >= 250.0 {
+            (4usize, pw_a, ph_a)
+        } else if pw_b >= 480.0 {
+            (2usize, pw_b, ph_b)
+        } else {
+            (1usize, pw_c, ph_c)
+        };
+        let sy = ph + TITLE + gap;
+        // 底部空档塞不下（小窗口）就让整排往上让一点——宁可临时压住视口下沿，也不允许重叠/出屏
+        let need = (4usize.div_ceil(cols) as f32) * sy;
+        let band_top = band_top.min((area.bottom() - gap - need).max(area.top() + gap));
+        // 布局参数变了、或者还在启动后的"稳定期"内：重新摆一遍（之后位置归用户）
+        let mut relayout = self.settle > 0;
+        if relayout && !self.areas_reset {
+            // 窗口的位置/尺寸是有记忆的：重摆之前先把 egui 记的那份忘掉，
+            // 否则原来的大窗口会把隔壁那块盖住（fixed_size 也压不住已存的尺寸）
+            ctx.memory_mut(|m| m.reset_areas());
+            self.areas_reset = true;
+        }
+        self.settle = self.settle.saturating_sub(1);
+        let sz = egui::vec2(pw, ph);
+        if (sz.x - self.last_screen.x).abs() > 0.5 || (sz.y - self.last_screen.y).abs() > 0.5 {
+            relayout = true;
+        }
+        self.last_screen = sz;
+        let mut init = self.placed;
+        for k in 0..4 {
+            if init[k] {
+                relayout = true;
+            }
+        }
+        let panels: [(&str, bool); 4] = [
+            ("T_hub（主站张力）", self.p_t_hub),
+            ("L0（绞盘原长）", self.p_l0),
+            ("e（偏心率）", self.p_e),
+            ("频谱（flex_rms）", self.p_spec),
+        ];
+        // 顺序流式摆放：每个面板放到"上一块的右边缘 + gap"，放不下就换行。
+        // 位置用上一帧的实测矩形推进 ⇒ 结构上不可能重叠，也永远在窗口内。
+        let mut cursor = egui::pos2(area.left() + gap, band_top + gap);
+        let mut row_h = 0.0f32;
+        for (k, (title, shown)) in panels.iter().enumerate() {
+            if !self.prev_show[k] && *shown {
+                relayout = true;
+            }
+            let mut open = *shown;
+            let want = cursor;
+            let mut win = egui::Window::new(*title)
+                .id(egui::Id::new(("chart_panel", k)))
+                .open(&mut open)
+                .movable(true)
+                .resizable(!relayout) // 重摆期间不许 egui 按记忆调尺寸，摆完再放开
+                .collapsible(false);
+            if relayout {
+                win = win.current_pos(want).fixed_size([pw, ph]);
+            } else {
+                win = win.default_size([pw, ph]);
+            }
+            let r = match k {
+                0 => win.show(ctx, |ui| self.chart_panel(ui, 0, &snap, egui::vec2(pw, ph))),
+                1 => win.show(ctx, |ui| self.chart_panel(ui, 1, &snap, egui::vec2(pw, ph))),
+                2 => win.show(ctx, |ui| self.chart_panel(ui, 2, &snap, egui::vec2(pw, ph))),
+                _ => win.show(ctx, |ui| self.chart_panel(ui, 3, &snap, egui::vec2(pw, ph))),
+            };
+            match k {
+                0 => self.p_t_hub = open,
+                1 => self.p_l0 = open,
+                2 => self.p_e = open,
+                _ => self.p_spec = open,
+            }
+            self.prev_show[k] = *shown;
+            if let Some(ir) = r {
+                let rc = ir.response.rect;
+                self.last_rects[k] = rc;
+                row_h = row_h.max(rc.height());
+                cursor.x = rc.right() + gap;
+                if cursor.x + rc.width() > area.right() - gap {
+                    cursor.x = area.left() + gap;
+                    cursor.y += row_h + gap;
+                    row_h = 0.0;
+                }
+                // 到底了就地夹住（不回到顶上去，免得重叠）
+                if cursor.y + rc.height() > area.bottom() - gap {
+                    cursor.y = (area.bottom() - gap - rc.height()).max(area.top() + gap);
+                }
+            }
+            init[k] = false;
+        }
+        self.placed = init;
+        if self.settle == 0 {
+            self.areas_reset = false;
+        }
     }
 
     // ------------------------------------------------------------ 三个视口
@@ -434,29 +846,19 @@ impl App {
     /// 深度（正 = 更远）= −v·sinθ + w·cosθ，与投影是同一个旋转，只给遮挡判断用。
     /// `z_exag` = 面外夸张因子：只乘 z，面内的比例尺仍是原来看惯的那个。
     fn project(&self, r: Vec3, scale: f64, c: egui::Pos2, z_exag: f64) -> egui::Pos2 {
-        let (syaw, cyaw) = self.yaw.sin_cos();
-        let (spit, cpit) = self.pitch.sin_cos();
-        let u = r.x * cyaw - r.y * syaw;
-        let v = r.x * syaw + r.y * cyaw;
-        let w = r.z * z_exag;
-        egui::pos2(c.x + (u * scale) as f32, c.y - ((v * cpit + w * spit) * scale) as f32)
+        ortho(self.yaw, self.pitch, Vec3::new(r.x, r.y, r.z * z_exag), scale, c)
     }
 
     /// 视线方向的深度（正 = 离观察者更远），与 `project` 用的是同一个 yaw/pitch。
     fn depth(&self, r: Vec3) -> f64 {
-        let (syaw, cyaw) = self.yaw.sin_cos();
-        let (spit, cpit) = self.pitch.sin_cos();
-        -spit * (r.x * syaw + r.y * cyaw) + cpit * r.z
-    }
-
-    /// 该点是否被地球挡住：投影落在地球圆内，且在视线的远端。
-    fn is_hidden(&self, r: Vec3, scale: f64, c: egui::Pos2, earth_r: f32) -> bool {
-        (self.project(r, scale, c, 0.0) - c).length() < earth_r && self.depth(r) > 0.0
+        ortho_depth(self.yaw, self.pitch, r)
     }
 
     /// 宏观视口：地球圆 + 轨道 + 系绳，三者共用同一个正交投影（RFC-0002 §3 Phase D）。
     ///
-    /// 面外位移按 `OOP_EXAG` 显式夸大：真实的 z 只有几十米，而这里 1 px ≈ 33 km，
+    /// **画家顺序**：背景 → 远端轨道 → 地球（不透明，挡住后面的一切）→ 近端轨道 → 系绳。
+    /// 远端轨道不"画在地球上面变暗"——它就该被地球盖住，露出来的只有投影落在地球圆外的部分。
+    /// 面外位移按 `OOP_EXAG` 显式夸大：真实的 z 只有几十米，而这里 1 px ≈ 35 km，
     /// 不夸大就永远看不见。视口标题印着这个因子，左上角另给真实的 z 米数。
     fn draw_macro(&mut self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
         let p = ui.painter_at(rect);
@@ -476,76 +878,110 @@ impl App {
         let scale = rect.height() as f64 * 0.42 / hub_r;
         let c = rect.center();
         let earth_r = (R_EARTH * scale) as f32;
+
+        // 轨道采样：240 段虚线，逐点记深度符号（depth > 0 = 在地球后面）
+        let steps = 240usize;
+        let samples: Vec<(egui::Pos2, bool)> = (0..=steps)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / steps as f64;
+                let r = Vec3::xy(hub_r * a.cos(), hub_r * a.sin());
+                (self.project(r, scale, c, 0.0), self.depth(r) > 0.0)
+            })
+            .collect();
+        // 一条虚线只归一边：跨过深度零点的两段按"任一端在远端"算远端
+        let draw_orbit = |far: bool, col: egui::Color32| {
+            for k in (1..=steps).step_by(2) {
+                let (a, a_far) = samples[k - 1];
+                let (b, b_far) = samples[k];
+                if (a_far || b_far) == far {
+                    p.line_segment([a, b], egui::Stroke::new(1.0_f32, col));
+                }
+            }
+        };
+        draw_orbit(true, egui::Color32::from_rgb(38, 56, 80)); // 远半圈：先画，随后被不透明的地球盖住
         p.circle_filled(c, earth_r, egui::Color32::from_rgb(16, 67, 107));
         p.circle_stroke(c, earth_r, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 140, 200)));
+        draw_orbit(false, egui::Color32::from_rgb(70, 110, 150)); // 近半圈：在地球前面，压在地球上是对的
 
-        // 轨道 = 椭圆折线（虚线用隔段画近似）。倾斜视角下轨道有两个交点落在地球圆内：
-        // 那半圈在几何上确实被地球挡住，画暗一档，不做假。
-        let steps = 240usize;
-        let mut prev = self.project(Vec3::xy(hub_r, 0.0), scale, c, 0.0);
-        let mut prev_hidden = self.is_hidden(Vec3::xy(hub_r, 0.0), scale, c, earth_r);
-        for k in 1..=steps {
-            let a = std::f64::consts::TAU * k as f64 / steps as f64;
-            let r = Vec3::xy(hub_r * a.cos(), hub_r * a.sin());
-            let cur = self.project(r, scale, c, 0.0);
-            let hidden = self.is_hidden(r, scale, c, earth_r);
-            if k % 2 == 0 {
-                p.line_segment(
-                    [prev, cur],
-                    egui::Stroke::new(
-                        1.0_f32,
-                        if hidden && prev_hidden {
-                            egui::Color32::from_rgb(38, 56, 80)
-                        } else {
-                            egui::Color32::from_rgb(70, 110, 150)
-                        },
-                    ),
-                );
-            }
-            prev = cur;
-            prev_hidden = hidden;
-        }
-
-        // 系绳：11 个节点的绝对地心坐标 = 主站绝对位置 + 相对偏移，z 按夸张因子放大
+        // 系绳：11 个节点的绝对地心坐标 = 主站绝对位置 + 相对偏移，z 按夸张因子放大后投影。
+        // 被地球挡住的节点不画；跨地平线的段二分截到视界（8 次迭代 ≈ 段长的 0.4%），
+        // 系绳在地平线处"沉下去"，而不是停在空中或压在地球上面。
         let abs = |i: usize| {
             Vec3::new(s.origin.x + s.pos[i].0, s.origin.y + s.pos[i].1, s.origin.z + s.z[i])
         };
+        let nodes3: Vec<Vec3> = (0..NODES).map(abs).collect();
         let mut pts: Vec<egui::Pos2> =
-            (0..NODES).map(|i| self.project(abs(i), scale, c, OOP_EXAG)).collect();
-        // 100 km 在轨道比例尺上只有 ~6 px：给最小可见长度（沿用 2D 版的做法），
-        // 沿 hub→tip 方向整体放大，形状不变。
+            nodes3.iter().map(|&r| self.project(r, scale, c, OOP_EXAG)).collect();
+        // 同一个遮挡判据：在视线远端，且投影落在地球圆内
+        let blocked = |r: Vec3, q: egui::Pos2| self.depth(r) > 0.0 && (q - c).length() < earth_r;
+        let mut hid = [false; NODES];
+        for i in 0..NODES {
+            hid[i] = blocked(nodes3[i], pts[i]);
+        }
+        // 100 km 在轨道比例尺上只有 ~6 px：末端可见时给最小可见长度（沿用 2D 版的做法），
+        // 沿 hub→tip 方向整体放大，形状不变；末端被挡住时不放大（那是几何截断，不是尺寸问题）。
         let hub_p = pts[0];
-        let len = (pts[NODES - 1] - hub_p).length();
-        if len < MIN_TETHER_PX {
-            if len > 1e-3 {
+        if !hid[NODES - 1] {
+            let len = (pts[NODES - 1] - hub_p).length();
+            if len > 1e-3 && len < MIN_TETHER_PX {
                 let f = MIN_TETHER_PX / len;
                 for q in pts.iter_mut().skip(1) {
                     *q = hub_p + (*q - hub_p) * f;
                 }
-            } else {
-                pts[NODES - 1] = hub_p + egui::vec2(MIN_TETHER_PX, 0.0);
             }
         }
-        let tip = pts[NODES - 1];
-        for w in pts.windows(2) {
-            p.line_segment([w[0], w[1]], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(230, 200, 60)));
+        for i in 0..SEGS {
+            if hid[i] && hid[i + 1] {
+                continue; // 整段在地球后面
+            }
+            let (mut a2, mut b2) = (pts[i], pts[i + 1]);
+            if hid[i] != hid[i + 1] {
+                // 从可见端向不可见端二分，收敛到视界上的交点
+                let (v3, h3, v2, h2) = if hid[i] {
+                    (nodes3[i + 1], nodes3[i], pts[i + 1], pts[i])
+                } else {
+                    (nodes3[i], nodes3[i + 1], pts[i], pts[i + 1])
+                };
+                let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                for _ in 0..8 {
+                    let m = 0.5 * (lo + hi);
+                    let q3 = v3.scale(1.0 - m as f64).add(h3.scale(m as f64));
+                    if blocked(q3, self.project(q3, scale, c, OOP_EXAG)) {
+                        hi = m;
+                    } else {
+                        lo = m;
+                    }
+                }
+                let edge = v2 + (h2 - v2) * lo;
+                if hid[i] {
+                    a2 = edge;
+                } else {
+                    b2 = edge;
+                }
+            }
+            p.line_segment([a2, b2], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(230, 200, 60)));
         }
-        p.text(tip + egui::vec2(6.0, -3.0), egui::Align2::LEFT_BOTTOM, "系绳 100 km",
-               egui::FontId::proportional(10.0), egui::Color32::from_rgb(200, 190, 120));
-        p.circle_filled(hub_p, 3.0, egui::Color32::from_rgb(255, 220, 90));
-        p.circle_filled(tip, 2.5, egui::Color32::from_rgb(90, 220, 140));
-        // 推力箭头（只表达量级，方向沿屏幕切向近似；不参与 3D 投影）
-        if s.thrust > 1.0 {
-            let len = 14.0 + 26.0 * (s.thrust / 500.0).min(1.0) as f32;
-            let start = hub_p + egui::vec2(2.0, 0.0);
-            p.add(egui::Shape::line(
-                vec![start, start + egui::vec2(len, 0.0)],
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)),
-            ));
-            // 标签放在箭头**下方**居中：箭头右侧正是系绳/末端的方位，压上去会看不清
-            p.text(start + egui::vec2(len * 0.5, 16.0), egui::Align2::CENTER_TOP,
-                   format!("F {:.0} N", s.thrust),
-                   egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
+        let tip = pts[NODES - 1];
+        if !hid[NODES - 1] {
+            p.text(tip + egui::vec2(6.0, -3.0), egui::Align2::LEFT_BOTTOM, "系绳 100 km",
+                   egui::FontId::proportional(10.0), egui::Color32::from_rgb(200, 190, 120));
+            p.circle_filled(tip, 2.5, egui::Color32::from_rgb(90, 220, 140));
+        }
+        if !hid[0] {
+            p.circle_filled(hub_p, 3.0, egui::Color32::from_rgb(255, 220, 90));
+            // 推力箭头（只表达量级，方向沿屏幕切向近似；不参与 3D 投影）
+            if s.thrust > 1.0 {
+                let len = 14.0 + 26.0 * (s.thrust / 500.0).min(1.0) as f32;
+                let start = hub_p + egui::vec2(2.0, 0.0);
+                p.add(egui::Shape::line(
+                    vec![start, start + egui::vec2(len, 0.0)],
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)),
+                ));
+                // 标签放在箭头**下方**居中：箭头右侧正是系绳/末端的方位，压上去会看不清
+                p.text(start + egui::vec2(len * 0.5, 16.0), egui::Align2::CENTER_TOP,
+                       format!("F {:.0} N", s.thrust),
+                       egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
+            }
         }
         p.text(rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP,
                format!("主站 520 km · 质心 a {:.1} km · e {:.5}", s.a_alt, s.ecc),
@@ -557,46 +993,184 @@ impl App {
                egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 170, 200));
     }
 
-    /// 共转视口：上下两条**都**是弦对齐（主站→末端转成水平），共用同一套弧长参数。
-    ///   上条 = 面内弯曲：节点相对弦的法向偏移 ×50（与 2D 版逐像素同一套算法）；
-    ///   下条 = 面外 z 随弧长（RFC-0002 §3 Phase D「共转视口显示面外弯曲」）：
-    ///          纵向按 `Z_STRIP_EXAG` 夸张，条带标题里同时印因子与**真实** max|z|（米）。
-    /// 两条都按 T/T_nom 上色：灰 <0.2、绿 ≈1、红 >1.3；上条逐段标 kN。
-    /// 面外关闭时下条是一条平直的零线并写明「max|z| = 0.00 m」——通道在不在，一眼能看出来。
-    fn draw_tether(&self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
+    /// 共转视口：以主站为原点的本地 **45° 等轴测**视图（RFC-0002 §3 Phase D）。
+    /// 画的是**相对弦的偏离**，不是绝对位置——否则末端的面外摆动会把整幅图拧成一根竖刺：
+    ///   x = 沿弦弧长 s_i（0 … 100 km，真实尺度）；
+    ///   y = 面内法向偏离 dev_y = y_i（弦对齐已经去掉面内刚体倾斜）；
+    ///   z = 面外偏离 dev_z = z_i − (s_i/s_tip)·z_tip（去掉面外刚体倾斜）；
+    /// 于是未变形的弦就是 x 轴本身，成题带子 = 轴与曲线之间的面积。
+    /// 夸张因子固定：Y ×300、Z ×2000，都印在轴上；真实米数在左下角块。
+    /// 画法：三根带刻度的轴 → x-y / x-z 两条细投影 → **弦与系绳之间的半透明填充带**
+    /// （"积分"：偏离量直接看面积）→ 未变形的弦 → 系绳本体（按 T/T_nom 上色，远→近排序）。
+    /// 数字一律是真实米数（左下角块），只有画面长度被放大，因子印在轴上。
+    fn draw_tether(&mut self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
-        // 弦对齐：把主站->末端旋转到水平
+
+        // 相机：主键拖动改 yaw/pitch（与宏观视口同一套公式），双击回到 45° 等轴测
+        let resp = ui.interact(rect, ui.id().with("tether3d"), egui::Sense::click_and_drag());
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.tyaw += d.x as f64 * 0.0087;
+            self.tpitch = (self.tpitch + d.y as f64 * 0.0087).clamp(-1.55, 1.55);
+        }
+        if resp.double_clicked() {
+            self.tyaw = TYAW_DEFAULT;
+            self.tpitch = TPITCH_DEFAULT;
+        }
+        let (tyaw, tpitch) = (self.tyaw, self.tpitch);
+
+        // 弦对齐：把主站->末端旋转到水平，得到每个节点的 (沿弦米数, 面内法向米数)
         let (hx, hy) = s.pos[0];
         let (tx, ty) = s.pos[NODES - 1];
         let (dx, dy) = (tx - hx, ty - hy);
         let ang = -dy.atan2(dx);
-        let (ca, sa) = (ang.cos() as f32, ang.sin() as f32);
-        let rot = |x: f64, y: f64| -> egui::Vec2 {
-            let (x, y) = ((x - hx) as f32, (y - hy) as f32);
-            egui::vec2(x * ca - y * sa, x * sa + y * ca)
-        };
-        let span = ((tx - hx).hypot(ty - hy)) as f32;
-        let scale = (rect.width() - 40.0) / span.max(1.0);
-        // 节点在弦系里的坐标：(沿弦的弧长分数 t ∈ 0..1, 相对弦的法向偏移 米)。
-        // 刚体倾斜下法向偏移 ≡ 0，所以上条只装面内挠度。
-        let nodes: Vec<(f32, f32)> = (0..NODES)
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let chord = ((tx - hx).hypot(ty - hy)).max(1.0);
+        let nodes: Vec<(f64, f64)> = (0..NODES)
             .map(|i| {
-                let r = rot(s.pos[i].0, s.pos[i].1);
-                ((r.x / span.max(1.0)).clamp(0.0, 1.0), r.y)
+                let (x, y) = (s.pos[i].0 - hx, s.pos[i].1 - hy);
+                (x * ca - y * sa, (x * sa + y * ca).clamp(-chord, chord))
             })
             .collect();
+        // 面外**偏离**：去掉末端刚体倾斜后的残差（和频谱用的 flex 是同一个量）
+        let z_tip = s.z[NODES - 1];
+        let dev_z: Vec<f64> = (0..NODES)
+            .map(|i| s.z[i] - (nodes[i].0 / chord).clamp(0.0, 1.0) * z_tip)
+            .collect();
+        let world = |x: f64, y: f64, z: f64| Vec3::new(x, y * Y_EXAG, z * Z_EXAG);
 
-        // 上下两条：等高的条带，中间留一条 20 px 的缝放标题
-        let gap = 20.0;
-        let strip_h = ((rect.height() - gap) * 0.5).max(40.0);
-        let top = egui::Rect::from_min_size(rect.left_top(), egui::vec2(rect.width(), strip_h));
-        let bot = egui::Rect::from_min_size(
-            rect.left_top() + egui::vec2(0.0, strip_h + gap),
-            egui::vec2(rect.width(), strip_h),
-        );
-        // 两条共用的水平映射：弦的 0..1 → 条带的 left+20 .. right-20（与 2D 版逐像素相同）
-        let x_of = |strip: egui::Rect, t: f32| strip.left() + 20.0 + t * (strip.width() - 40.0);
+        // 比例尺与原点：用**固定名义画幅**（弦 + 名义峰值偏离）来定，不用实测数据定。
+        // 这样每帧形状不跳动，也保证整段运行的摆动都落在面板内（不会把带子/茎画出画外）。
+        let mut bb = egui::Rect::NOTHING;
+        for r in [
+            Vec3::default(),
+            world(chord, 0.0, 0.0),
+            world(0.0, NOM_Y_M, 0.0),
+            world(0.0, 0.0, NOM_Z_M),
+        ] {
+            bb.extend_with(ortho(tyaw, tpitch, r, 1.0, egui::Pos2::ZERO));
+        }
+        let mut avail = rect.shrink(20.0);
+        avail.min.y += 30.0; // 顶部留给 Z 标签
+        avail.max.y -= 76.0; // 底部留给数值块
+        avail.max.x -= 92.0; // 右侧留给 X 标签
+        let scale = (avail.width() as f64 / bb.width().max(1.0) as f64)
+            .min(avail.height() as f64 / bb.height().max(1.0) as f64);
+        // bb 是在 scale=1 下量的（单位=米），换成像素后再平移到可用区域中心
+        let origin = avail.center() - bb.center().to_vec2() * scale as f32;
+        let to_px = |x: f64, y: f64, z: f64| ortho(tyaw, tpitch, world(x, y, z), scale, origin);
+
+        // 先算出弦（未变形）与系绳（实际）两串屏幕点，后面茎、带子、刻度碰撞检测都要用
+        let chord_pts: Vec<egui::Pos2> = nodes.iter().map(|&(x, _)| to_px(x, 0.0, 0.0)).collect();
+        let poly: Vec<egui::Pos2> = (0..NODES).map(|i| to_px(nodes[i].0, nodes[i].1, dev_z[i])).collect();
+        let dist_to_curve = |q: egui::Pos2| -> f32 {
+            let mut d = f32::INFINITY;
+            for i in 0..SEGS {
+                let (a, b) = (poly[i], poly[i + 1]);
+                let ab = b - a;
+                let t = if ab.length_sq() > 1e-6 {
+                    ((q - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                d = d.min((q - (a + ab * t)).length());
+            }
+            d
+        };
+
+        // ---- 三根轴：箭头 + 刻度 + "真实 / 夸张"标签（标签一律放在轴的外端、朝画外）
+        let axis_col = egui::Color32::from_rgb(88, 116, 150);
+        let tick_col = egui::Color32::from_rgb(66, 88, 116);
+        let label_col = egui::Color32::from_rgb(142, 170, 206);
+        let arrow = |from: egui::Pos2, to: egui::Pos2| {
+            p.line_segment([from, to], egui::Stroke::new(1.5_f32, axis_col));
+            let d = (to - from).normalized();
+            let n = egui::vec2(-d.y, d.x);
+            p.line_segment([to, to - d * 6.0 + n * 3.0], egui::Stroke::new(1.5_f32, axis_col));
+            p.line_segment([to, to - d * 6.0 - n * 3.0], egui::Stroke::new(1.5_f32, axis_col));
+        };
+        // 刻度画在轴的**一侧**（不横跨轴线），且落在系绳曲线上就干脆不画
+        let tick = |at: egui::Pos2, d: egui::Vec2| {
+            if dist_to_curve(at) < 5.0 {
+                return;
+            }
+            let n = egui::vec2(-d.y, d.x) * 4.0;
+            p.line_segment([at, at + n], egui::Stroke::new(1.0_f32, tick_col));
+        };
+        // 三根轴画到"名义画幅"的边界（箭头 = 该轴的量程端点），标签就挂在箭头外面
+        let x_end = to_px(chord, 0.0, 0.0);
+        let y_end = to_px(0.0, NOM_Y_M, 0.0);
+        let z_end = to_px(0.0, 0.0, NOM_Z_M);
+        arrow(origin, x_end);
+        arrow(origin, y_end);
+        arrow(origin, z_end);
+        let xd = (x_end - origin).normalized();
+        let yd = (y_end - origin).normalized();
+        let zd = (z_end - origin).normalized();
+        for f in [0.25, 0.5, 0.75] {
+            tick(origin + (x_end - origin) * f, xd);
+        }
+        tick(origin + (y_end - origin) * 0.5, yd);
+        tick(origin + (z_end - origin) * 0.5, zd);
+        // 标签放在各自轴的远端、沿轴向外偏移：X 在箭头外，Y/Z 在箭头上方
+        p.text(x_end + xd * 9.0, egui::Align2::LEFT_TOP,
+               format!("X {:.0} km（真实）", chord / 1e3),
+               egui::FontId::monospace(10.0), label_col);
+        p.text(y_end + yd * 7.0, egui::Align2::LEFT_BOTTOM,
+               format!("Y 面内弯曲 ×{:.0}", Y_EXAG),
+               egui::FontId::monospace(10.0), label_col);
+        p.text(z_end + zd * 7.0, egui::Align2::CENTER_BOTTOM,
+               format!("Z 面外 ×{:.0}", Z_EXAG),
+               egui::FontId::monospace(10.0), label_col);
+
+        // ---- 两条阴影投影（x-y 平面、x-z 平面）：细而暗，压在填充带与茎下面
+        let shadow = egui::Color32::from_rgb(56, 76, 100);
+        for i in 0..SEGS {
+            let (x0, y0) = nodes[i];
+            let (x1, y1) = nodes[i + 1];
+            p.line_segment([to_px(x0, y0, 0.0), to_px(x1, y1, 0.0)], egui::Stroke::new(1.0_f32, shadow));
+            p.line_segment([to_px(x0, 0.0, dev_z[i]), to_px(x1, 0.0, dev_z[i + 1])], egui::Stroke::new(1.0_f32, shadow));
+        }
+
+        // ---- 茎：每个节点从"弦上应该在哪"连到"实际在哪"。这就是偏离的方向与大小本身。
+        let stem_col = egui::Color32::from_rgba_unmultiplied(150, 170, 200, 140); // ~55% alpha
+        for i in 0..NODES {
+            let (a, b) = (chord_pts[i], poly[i]);
+            if (b - a).length() >= 2.0 {
+                p.line_segment([a, b], egui::Stroke::new(1.0_f32, stem_col));
+                p.circle_filled(a, 1.5, stem_col); // 弦上的"本该在这"标记
+            }
+        }
+
+        // ---- "积分"填充带 + 弦
+        // 弦按同样的弧长采样成 11 点，于是每一段 [弦_i, 弦_i+1, 绳_i+1, 绳_i] 就是一个凸四边形，
+        // 10 块拼起来正好是弦与系绳之间的面积（比非凸多边形一次填充稳妥，不出伪影）。
+        let ribbon = egui::Color32::from_rgba_unmultiplied(96, 156, 200, 112); // ~44% alpha
+        for i in 0..SEGS {
+            p.add(egui::Shape::convex_polygon(
+                vec![chord_pts[i], chord_pts[i + 1], poly[i + 1], poly[i]],
+                ribbon,
+                egui::Stroke::NONE,
+            ));
+        }
+        let chord_col = egui::Color32::from_rgb(150, 160, 180);
+        p.line_segment([chord_pts[0], chord_pts[NODES - 1]], egui::Stroke::new(1.0_f32, chord_col));
+        // 弦的标签：放在弦中点、沿弦的法向偏移（避开带子与茎）
+        let chord_mid = chord_pts[0] + (chord_pts[NODES - 1] - chord_pts[0]) * 0.5;
+        let cdir = (chord_pts[NODES - 1] - chord_pts[0]).normalized();
+        let cnorm = egui::vec2(-cdir.y, cdir.x);
+        // 标签放在带子的**反侧**：先看系绳中段在中线的哪一边
+        let side = (poly[NODES / 2] - chord_pts[NODES / 2]).dot(cnorm);
+        let (off, align) = if side >= 0.0 {
+            (-12.0, egui::Align2::CENTER_BOTTOM)
+        } else {
+            (12.0, egui::Align2::CENTER_TOP)
+        };
+        p.text(chord_mid + cnorm * off, align, "弦（未变形）",
+               egui::FontId::monospace(10.0), chord_col);
+
+        // ---- 系绳本体：按 T/T_nom 上色，远→近排序后用画家顺序画
         let color_of = |i: usize| {
             let ratio = if s.t_nom > 0.0 { s.ten[i] / s.t_nom } else { 0.0 };
             if ratio < 0.2 {
@@ -607,53 +1181,44 @@ impl App {
                 egui::Color32::from_rgb(90, 210, 130)
             }
         };
-
-        // ---- 上条：面内弯曲 ×50（原样搬过来）
-        let inplane: Vec<egui::Pos2> = nodes
-            .iter()
-            .map(|&(t, normal)| egui::pos2(x_of(top, t), top.center().y + normal * 50.0 * scale * 0.9))
+        let mut segs: Vec<(f64, egui::Pos2, egui::Pos2, usize)> = (0..SEGS)
+            .map(|i| {
+                let (x0, y0) = nodes[i];
+                let (x1, y1) = nodes[i + 1];
+                let d0 = ortho_depth(tyaw, tpitch, world(x0, y0, dev_z[i]));
+                let d1 = ortho_depth(tyaw, tpitch, world(x1, y1, dev_z[i + 1]));
+                (0.5 * (d0 + d1), poly[i], poly[i + 1], i)
+            })
             .collect();
-        for i in 0..SEGS {
-            p.line_segment([inplane[i], inplane[i + 1]], egui::Stroke::new(2.0_f32, color_of(i)));
-            let mid = inplane[i] + (inplane[i + 1] - inplane[i]) * 0.5;
-            p.text(mid + egui::vec2(0.0, -8.0), egui::Align2::CENTER_BOTTOM,
+        segs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, a, b, i) in &segs {
+            p.line_segment([*a, *b], egui::Stroke::new(2.0_f32, color_of(*i)));
+        }
+        // 每两段标一次 kN（真实张力，不是像素）
+        for i in (0..SEGS).step_by(2) {
+            p.text(poly[i] + (poly[i + 1] - poly[i]) * 0.5 + egui::vec2(0.0, -6.0), egui::Align2::CENTER_BOTTOM,
                    format!("{:.0}", s.ten[i] / 1e3),
                    egui::FontId::monospace(10.0), egui::Color32::from_rgb(190, 210, 230));
         }
-        p.circle_filled(inplane[0], 4.0, egui::Color32::from_rgb(255, 220, 90));
-        p.circle_filled(inplane[NODES - 1], 4.0, egui::Color32::from_rgb(90, 220, 140));
-        p.text(top.left_top() + egui::vec2(6.0, 3.0), egui::Align2::LEFT_TOP,
-               "上：面内弯曲 ×50 · 逐段标 kN", egui::FontId::monospace(10.0),
-               egui::Color32::from_rgb(120, 140, 170));
+        p.circle_filled(origin, 4.0, egui::Color32::from_rgb(255, 220, 90));
+        p.circle_filled(poly[NODES - 1], 3.5, egui::Color32::from_rgb(90, 220, 140));
 
-        // ---- 下条：面外 z 随弧长（×Z_STRIP_EXAG）
-        let z_scale = scale * Z_STRIP_EXAG;
-        let z_clip = strip_h * 0.5 - 8.0;
-        let out_of_plane: Vec<egui::Pos2> = (0..NODES)
-            .map(|i| {
-                let (t, _) = nodes[i];
-                let dz = (s.z[i] as f32 * z_scale).clamp(-z_clip, z_clip);
-                egui::pos2(x_of(bot, t), bot.center().y - dz) // 屏幕 y 向下，+z 画在上方
-            })
-            .collect();
-        // 零线：面外没开启时这里就是一条平线，别让它无声消失
-        p.line_segment(
-            [egui::pos2(bot.left() + 20.0, bot.center().y), egui::pos2(bot.right() - 20.0, bot.center().y)],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)),
-        );
-        for i in 0..SEGS {
-            p.line_segment([out_of_plane[i], out_of_plane[i + 1]], egui::Stroke::new(2.0_f32, color_of(i)));
-        }
-        p.circle_filled(out_of_plane[0], 4.0, egui::Color32::from_rgb(255, 220, 90));
-        p.circle_filled(out_of_plane[NODES - 1], 4.0, egui::Color32::from_rgb(90, 220, 140));
-        let max_z = s.z.iter().fold(0.0f64, |m, q| m.max(q.abs()));
-        p.text(bot.left_top() + egui::vec2(6.0, 3.0), egui::Align2::LEFT_TOP,
-               if max_z > 0.0 {
-                   format!("下：面外 z ×{:.0} · 真实 max|z| = {:.2} m", Z_STRIP_EXAG, max_z)
-               } else {
-                   format!("下：面外 z ×{:.0} · max|z| = 0.00 m（面外模态未开启）", Z_STRIP_EXAG)
-               },
-               egui::FontId::monospace(10.0), egui::Color32::from_rgb(120, 140, 170));
+        // ---- 左下角数值块：真实米数 + 峰值偏离 + 轴因子 + 相机
+        let max_y = nodes.iter().fold(0.0f64, |m, &(_, y)| m.max(y.abs()));
+        let max_z = dev_z.iter().fold(0.0f64, |m, q| m.max(q.abs()));
+        let max_dev = nodes.iter().zip(dev_z.iter()).fold(0.0f64, |m, (&(_, y), &z)| m.max(y.hypot(z)));
+        p.text(rect.left_bottom() + egui::vec2(8.0, -6.0), egui::Align2::LEFT_BOTTOM,
+               format!(
+                   "面内 dev max|y| = {:.1} m（画面 ×{:.0}）\n\
+                    面外 dev max|z| = {:.3} m（画面 ×{:.0}）\n\
+                    最大偏离 = {:.1} m（弦到系绳的 3D 距离，填充带 = 积分）\n\
+                    轴：X {:.0} km 真实 · Y ±{:.0} m 真实 ×{:.0} · Z ±{:.0} m 真实 ×{:.0}\n\
+                    细线 = x-y / x-z 投影 · 绿/红 = T/T_nom\n\
+                    yaw {:+.0}° pitch {:+.0}° · 拖拽旋转 / 双击回等轴测",
+                   max_y, Y_EXAG, max_z, Z_EXAG, max_dev, chord / 1e3, NOM_Y_M, Y_EXAG, NOM_Z_M, Z_EXAG,
+                   tyaw.to_degrees(), tpitch.to_degrees()
+               ),
+               egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 172, 200));
     }
 
     fn draw_scope(&self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
@@ -692,57 +1257,213 @@ impl App {
                egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 170, 200));
     }
 
-    fn draw_charts(&self, ui: &egui::Ui, rect: egui::Rect) {
+    /// 一个示波器面板（画在窗口的 `rect` 里）：说明 chip、参考虚线、曲线，底部一行读法说明。
+    /// idx: 0 = T_hub, 1 = L0, 2 = e, 3 = 频谱。
+    fn chart_panel(&mut self, ui: &mut egui::Ui, idx: usize, s: &Snap, size: egui::Vec2) {
+        // 显式占一块固定高度的内容：否则窗口会缩到"内容自然大小"，第一次画时内容为空 → 窗口塌成一像素
+        // 内容尺寸由布局给定：若用 available_*，窗口第一次画时会被"自然大小"反向撑大，
+        // 于是四块并排就会互相压住
+        let w = size.x.max(60.0);
+        let h = size.y.max(10.0);
+        let (outer, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+        let rect = outer.shrink2(egui::vec2(3.0, 3.0));
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
-        if self.hist.len() < 2 {
+        let dim = egui::Color32::from_rgb(120, 140, 170);
+        // 说明文字带一块底色 chip：曲线从文字下面穿过时也读得清
+        let chip_col = egui::Color32::from_rgba_unmultiplied(8, 12, 21, 190); // ~75% 不透明
+        let chip = |pos: egui::Pos2, text: String, col: egui::Color32| {
+            let galley = p.layout_no_wrap(text, egui::FontId::monospace(10.0), col);
+            let r = egui::Rect::from_min_size(pos, galley.size());
+            p.rect_filled(r.expand(2.0), 2.0, chip_col);
+            p.galley(r.min, galley, col);
+        };
+        if idx == 3 {
+            self.spectrum_panel(rect, ui.painter_at(rect));
             return;
         }
-        let strips = 3usize;
-        let h = rect.height() / strips as f32;
-        let cols = [
-            (egui::Color32::from_rgb(255, 170, 60), 0usize),
-            (egui::Color32::from_rgb(90, 210, 130), 1),
-            (egui::Color32::from_rgb(120, 170, 255), 2),
-        ];
-        for (color, idx) in cols {
-            let top = rect.top() + idx as f32 * h;
-            let mut lo = f64::INFINITY;
-            let mut hi = f64::NEG_INFINITY;
-            for r in &self.hist {
+        if self.hist.len() < 2 {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "等待采样…",
+                   egui::FontId::monospace(11.0), egui::Color32::from_rgb(120, 140, 170));
+            return;
+        }
+        let top = rect.top();
+        let h = (rect.height() - 13.0).max(20.0);
+        let color = [egui::Color32::from_rgb(255, 170, 60),
+                     egui::Color32::from_rgb(90, 210, 130),
+                     egui::Color32::from_rgb(120, 170, 255)][idx];
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for r in &self.hist {
+            let v = match idx {
+                0 => r.1,
+                1 => r.2,
+                _ => r.3,
+            };
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if !(hi > lo) {
+            return;
+        }
+        let n = self.hist.len();
+        let pts: Vec<egui::Pos2> = self
+            .hist
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
                 let v = match idx {
                     0 => r.1,
                     1 => r.2,
                     _ => r.3,
                 };
-                lo = lo.min(v);
-                hi = hi.max(v);
+                let x = rect.left() + 8.0 + (rect.width() - 16.0) * (i as f32 / (n - 1) as f32);
+                let y = top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+                egui::pos2(x, y)
+            })
+            .collect();
+        // 参考虚线：T_hub 对 t_nom、L0 对 l0_ref。只在面板自己的量程里画，
+        // 超范围就贴到边上并写成"（超出量程）"，绝不静默丢掉。
+        let reference = match idx {
+            0 => Some((s.t_nom / 1e3, format!("t_nom {:.1}", s.t_nom / 1e3), egui::Color32::from_rgb(150, 120, 60))),
+            1 => Some((s.l0_ref, format!("L0_ref {:.2}", s.l0_ref), egui::Color32::from_rgb(70, 130, 95))),
+            _ => None,
+        };
+        if let Some((v, label, col)) = reference {
+            let inside = v >= lo && v <= hi;
+            let y = if v > hi {
+                top + 5.0
+            } else if v < lo {
+                top + h - 6.0
+            } else {
+                top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32)
+            };
+            let col = if inside { col } else { egui::Color32::from_rgb(92, 92, 92) };
+            let x_end = rect.right() - 8.0;
+            let mut x = rect.left() + 8.0;
+            while x < x_end {
+                p.line_segment(
+                    [egui::pos2(x, y), egui::pos2((x + 4.0).min(x_end), y)],
+                    egui::Stroke::new(1.0_f32, col),
+                );
+                x += 9.0;
             }
-            if !(hi > lo) {
-                continue;
-            }
-            let n = self.hist.len();
-            let pts: Vec<egui::Pos2> = self
-                .hist
-                .iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    let v = match idx {
-                        0 => r.1,
-                        1 => r.2,
-                        _ => r.3,
-                    };
-                    let x = rect.left() + 8.0 + (rect.width() - 16.0) * (i as f32 / (n - 1) as f32);
-                    let y = top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
-                    egui::pos2(x, y)
+            let txt = if inside { label } else { format!("{label}（超出量程）") };
+            let w = p.layout_no_wrap(txt.clone(), egui::FontId::monospace(10.0), col).size().x;
+            chip(egui::pos2(x_end - w, y - 13.0), txt, col);
+        }
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
+        let (name, hint) = [
+            ("T_hub (kN) 主站张力", "  ≥t_nom 绞盘放绳卸力 / <t_nom 有松弛风险"),
+            ("L0 (m) 段 0 原长（绞盘放缆量）", "  抬高 = 放缆，回落 = 小脑收回"),
+            ("e 偏心率", "  0 = 圆轨道；捕获会跳一档，大脑负责把它压回去"),
+        ][idx];
+        // 窄面板（四块并排时只有 ~200 pt）用短版说明，别让 chip 被面板边缘切掉
+        let narrow = rect.width() < 420.0;
+        let cap = if narrow {
+            format!("{name}  {lo:.1} .. {hi:.1}")
+        } else {
+            format!("{name}  {lo:.3} .. {hi:.3}{hint}")
+        };
+        let w = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
+        chip(egui::pos2(rect.right() - 8.0 - w.min(rect.width() - 16.0), top + 3.0), cap,
+             egui::Color32::from_rgb(150, 170, 200));
+        let foot = if narrow {
+            format!("独立自动量程 · 横轴 最近 {n}/{HISTORY} 帧")
+        } else {
+            format!("独立自动量程（高度不可跨条比较）· 横轴 = 最近 {n}/{HISTORY} 帧采样（不是墙钟）")
+        };
+        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 12.0), egui::Align2::LEFT_TOP,
+               foot, egui::FontId::monospace(9.0), dim);
+    }
+
+    /// 频谱面板：中点挠曲 flex_rms 的 4096 点 FFT（1 s 采样、Hann 窗、手写 radix-2）。
+    /// 只在缓冲前进过之后重算一次，不是每帧都算。
+    fn spectrum_panel(&mut self, rect: egui::Rect, p: egui::Painter) {
+        let dim = egui::Color32::from_rgb(120, 140, 170);
+        let chip_col = egui::Color32::from_rgba_unmultiplied(8, 12, 21, 190);
+        let chip = |pos: egui::Pos2, text: String, col: egui::Color32| {
+            let galley = p.layout_no_wrap(text, egui::FontId::monospace(10.0), col);
+            let r = egui::Rect::from_min_size(pos, galley.size());
+            p.rect_filled(r.expand(2.0), 2.0, chip_col);
+            p.galley(r.min, galley, col);
+        };
+        if self.sim.spec.dirty {
+            self.sim.spec.recompute();
+        }
+        let x0 = rect.left() + 8.0;
+        let x1 = rect.right() - 8.0;
+        let y0 = rect.top() + 16.0;
+        let y1 = rect.bottom() - 13.0;
+        let f_to_x = |f_mhz: f64| x0 + (x1 - x0) * (f_mhz / 50.0) as f32; // 0..50 mHz
+        p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)],
+                       egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
+        for f in [10.0, 20.0, 30.0, 40.0, 50.0] {
+            let x = f_to_x(f);
+            p.line_segment([egui::pos2(x, y1 - 3.0), egui::pos2(x, y1)],
+                           egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
+        }
+        {
+            let mag = &self.sim.spec.mag;
+            let n = mag.len().max(2);
+            let pts: Vec<egui::Pos2> = (0..n)
+                .map(|k| {
+                    let f_mhz = k as f64 * 1e3 / FFT_N as f64;
+                    egui::pos2(f_to_x(f_mhz), y1 - (y1 - y0) * mag[k].min(1.0))
                 })
                 .collect();
-            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
-            let name = ["T_hub (kN)", "L0 (m)", "e"][idx];
-            p.text(egui::pos2(rect.left() + 8.0, top + 4.0), egui::Align2::LEFT_TOP,
-                   format!("{name}  {:.3} .. {:.3}", lo, hi),
-                   egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 170, 200));
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(180, 140, 255))));
         }
+        // 已知频率的竖直虚线 + 标签（标签错开一行）
+        let marks = [(F_ROT_MHZ, format!("自转 {F_ROT_MHZ:.2} mHz (419 s)")),
+                     (F_FLEX_MHZ, format!("Phase B 裸系绳 89 s（{F_FLEX_MHZ:.2} mHz）"))];
+        for (idx, (f_mhz, label)) in marks.iter().enumerate() {
+            let x = f_to_x(*f_mhz);
+            let mut y = y0;
+            while y < y1 {
+                p.line_segment([egui::pos2(x, y), egui::pos2(x, (y + 4.0).min(y1))],
+                               egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 110, 140)));
+                y += 8.0;
+            }
+            chip(egui::pos2(x + 3.0, rect.top() + 15.0 + 12.0 * idx as f32), label.clone(),
+                 egui::Color32::from_rgb(150, 150, 175));
+        }
+        let excited = self.sim.spec.max_abs > 1e-6;
+        let (f1, t1) = self.sim.spec.peaks[0];
+        let (f2, t2) = self.sim.spec.peaks[1];
+        // 实测的位移量直接写出来，不猜方向
+        let why = if self.sim.bare {
+            "本场景 = 裸系绳，与 Phase B 同构".to_string()
+        } else {
+            format!("本场景：末端 2 t + 控制 → 峰移至 {f1:.2} mHz（{:+.1}% vs 裸系绳）", (f1 / F_FLEX_MHZ - 1.0) * 100.0)
+        };
+        let narrow = rect.width() < 420.0;
+        let peak_txt = if narrow {
+            format!("峰1 {f1:.2} mHz ({t1:.0} s)  峰2 {f2:.2} mHz ({t2:.0} s)")
+        } else {
+            format!(
+                "峰1 f = {f1:.2} mHz (T = {t1:.1} s)   峰2 f = {f2:.2} mHz (T = {t2:.1} s)   峰幅 ≈ {:.2} m   · {why}",
+                self.sim.spec.amp_m
+            )
+        };
+        let w = p.layout_no_wrap(peak_txt.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
+        chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 3.0), peak_txt,
+             egui::Color32::from_rgb(200, 180, 255));
+        let cap = if narrow {
+            format!("频谱 flex_rms · 0..50 mHz{}", if excited { "" } else { " · 面外未受激" })
+        } else {
+            format!(
+                "频谱 · 中点挠曲 flex_rms（弦去趋势面外残差，与 CLI 遥测同列）· 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样{}",
+                1e3 / FFT_N as f64,
+                if excited { "" } else { " · 面外未受激" }
+            )
+        };
+        chip(egui::pos2(x0, rect.top() + 3.0), cap, dim);
+        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 12.0), egui::Align2::LEFT_TOP,
+               if narrow { "1 s 采样 · 4096 点" } else {
+                   "采样在物理步里做（每 100 步 = 1 s 仿真时间，与倍速无关）· FFT 只在缓冲前进后重算"
+               },
+               egui::FontId::monospace(9.0), dim);
     }
 }
 
@@ -757,6 +1478,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 只存四个面板开关（窗口位置/大小由 egui 自己的 memory 持久化）
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let mask: String = [self.p_t_hub, self.p_l0, self.p_e, self.p_spec]
+            .iter()
+            .map(|b| if *b { '1' } else { '0' })
+            .collect();
+        storage.set_string(SHOW_KEY, mask);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick();
         self.frames += 1;
@@ -765,6 +1495,7 @@ impl eframe::App for App {
             ui.add_space(2.0);
             self.ui(ui);
         });
+        self.show_panels(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
             self.show_help = !self.show_help;
         }
@@ -821,22 +1552,25 @@ const HELP_TEXT: &str = "\
           橙箭头 = 主站推力(大脑层近/远地点开关圆化)。100 km 系绳在此比例只有 6 px，
           给了最小可见长度。真实的 z 只有几十米（1 px ≈ 35 km），所以面外位移按标题上的
           「面外 ×N」显式夸大，左上角同时给出真实的 z 米数——放大多少写得明明白白。
-共转系绳  相机锁定主站→末端弦线，上下两条都按弦对齐（同一个弧长横轴）× 同一个 T/T_nom
-          配色：灰<0.2 绿≈1 红>1.3。
-          上条 = 面内弯曲，法向偏移放大 ×50（真实纵向弛度约 150 m / 100 km），逐段标 kN；
-          下条 = **面外 z**（Phase B 的模态就在这里看），纵向放大 ×400，标题同时印真实
-          max|z| 米数。面外模态关着时下条是一条平直零线并写「max|z| = 0.00 m」。
+共转系绳  以主站为原点的 **3D 轴测**视图：X = 沿弦（100 km，真实尺度）、Y = 面内法向弯曲、
+          Z = 面外位移。三根轴都有刻度和标签——几何轴写真实长度，另外两根把夸张因子直接
+          印在轴上（Y ×50、Z ×400）。系绳是 11 节点 3D 折线（按 T/T_nom 上色，隔段标 kN），
+          另在 x-y / x-z 平面上各有一条细投影线：这两条线让「弯曲」和「面外」一眼分得开。
+          左下角块给真实 max|y| / max|z|（米）。主键拖拽旋转，双击回到默认视角。
+          面外模态关着时 z 恒为 0，块里写「面外 max|z| = 0.000 m」。
 末端 2 km 绳尖居中、100 m 网格；最后一段 10 km 比视口大，所以斜着出画。
 【面外模态】控制栏「面外模态 --oop」/ CLI `--oop`：勾上即**重置到 t = 0**并注入 Phase B 的
           确定性扰动——末端 +n̂·1 m/s、主站 −n̂·1·m_tip/m_hub（n̂ = 初始角动量方向，
           零净动量 ⇒ 质心不动）。默认关闭：关着时 z ≡ 0，物理与数字与以前一致。
           命令行：`--selftest 60 --oop` 打印 max|z| 并在其为 0 时以非零码退出；
           `--shot out.ppm --oop --frames 120` 跑 120 帧后存 PPM 截图。
-【底部三条曲线】与上方三视口同一时间轴
-T_hub(kN) 顶段张力。捕获瞬间冲到 ~358 kN，之后按轴向呼吸模态振荡；脊髓泄压阀开着时
-          几十秒收敛，关掉就一路振。
-L0(m)     绞盘段原长。只在 T_hub > 1.08·T_nom 时单向放绳；平静后小脑以 0.08 m/s 收回。
-e         质心偏心率。捕获/抛载各是一次冲量，会把它顶上去；大脑用 −k_e·e·r̂ 压回 0。
+【底部三条曲线】与上方三视口同一时间轴。三条**各自自动量程**：只看形状/相对变化，
+          高度不能跨条比较；横轴是最近 240 帧采样，不是墙钟。虚线是参考量。
+T_hub(kN) 主站张力，虚线 = t_nom。≥t_nom 绞盘在放绳卸力，<t_nom 有松弛风险。捕获瞬间
+          冲到 ~358 kN，之后按轴向呼吸模态振荡；脊髓泄压阀开着时几十秒收敛，关掉就一路振。
+L0(m)     段 0 原长（绞盘放缆量），虚线 = L0_ref。只在 T_hub > 1.08·T_nom 时单向放绳；
+          平静后小脑以 0.08 m/s 收回。
+e         质心偏心率。0 = 圆轨道；捕获/抛载各是一次冲量，会把它顶上去；大脑用 −k_e·e·r̂ 压回 0。
 【因果读法】e 阶跃 = 有冲量 → T_hub 尖峰 = 冲量传到顶部 → L0 抬升 = 泄压阀放绳卸力。
 【时间尺度】短跑 300 s 只看捕获与快环；轨道恢复要几千秒（一次捕获丢 31 m/s，500 N 需
           ~80 分钟），所以圆化请切「长跑 25 ks」。";
@@ -845,12 +1579,14 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--oop`：面外场景（RFC-0002 §3 Phase B 的确定性扰动）。默认关闭 ⇒ z ≡ 0。
     let oop = args.iter().any(|a| a == "--oop");
+    // `--bare`：Phase B 的原配置（不捕获载荷 + 控制器全关 + 同一个法向冲量）
+    let bare = args.iter().any(|a| a == "--bare");
     let selftest = args.iter().position(|a| a == "--selftest");
     if let Some(i) = selftest {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let ctx = egui::Context::default();
         let font = install_cjk_font(&ctx);
-        let mut app = App::new_dummy(oop);
+        let mut app = App::new_dummy(oop, bare);
         // 中文字形是否真的进来：'中' 的宽度应接近整字宽（全角），而不是回退豆腐块的窄框。
         // egui 要跑过一帧才建立字体表，所以先空转一帧再查询。
         let _ = ctx.run(egui::RawInput::default(), |_| {});
@@ -868,7 +1604,19 @@ fn main() -> eframe::Result<()> {
             app.tick();
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| app.ui(ui));
+                app.show_panels(ctx); // 与 update() 同一条路径：窗口也算自检的一部分
             });
+        }
+        if std::env::var("PANELRECTS").is_ok() {
+            let mut bad = 0;
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    if app.last_rects[i].intersects(app.last_rects[j]) {
+                        bad += 1;
+                    }
+                }
+            }
+            println!("面板: {:?} 重叠对数={bad}", &app.last_rects);
         }
         let s = app.sim.snap();
         println!(
@@ -879,18 +1627,43 @@ fn main() -> eframe::Result<()> {
         println!(
             "面外: max|z| = {:.3} m（节点相对主站，峰值）{}",
             app.sim.max_abs_z,
-            if oop { "，--oop 已在 t = 0 注入 n̂·1 m/s 的零净动量冲量" } else { "，平面场景未注入" }
+            if oop || bare { "，已在 t = 0 注入 n̂·1 m/s 的零净动量冲量" } else { "，平面场景未注入" }
         );
         println!(
-            "共转视口下条（面外 z）夸张 ×{:.0}；上条（面内弯曲）夸张 ×50",
-            Z_STRIP_EXAG
+            "共转 3D 视口轴夸张：Y 面内 ×{:.0}，Z 面外 ×{:.0}",
+            Y_EXAG, Z_EXAG
         );
-        if oop && app.sim.max_abs_z == 0.0 {
+        if bare {
+            println!("配置: 裸系绳 --bare（不捕获载荷、控制器全关）= Phase B 原场景");
+        }
+        // 频谱（flex_rms，1 s 采样）也报一份，方便与 CLI 的 11.2 mHz / 89 s 对照
+        if app.sim.spec.dirty {
+            app.sim.spec.recompute();
+        }
+        println!(
+            "频谱: 峰1 f = {:.2} mHz (T = {:.1} s)  峰2 f = {:.2} mHz (T = {:.1} s)  峰幅 ≈ {:.2} m，{} 个样本",
+            app.sim.spec.peaks[0].0,
+            app.sim.spec.peaks[0].1,
+            app.sim.spec.peaks[1].0,
+            app.sim.spec.peaks[1].1,
+            app.sim.spec.amp_m,
+            app.sim.spec.filled
+        );
+        if (oop || bare) && app.sim.max_abs_z == 0.0 {
             eprintln!("FAIL: --oop 场景的 max|z| = 0 —— 面外自由度没有接进来");
             std::process::exit(1);
         }
         return Ok(());
     }
+    // `--size WxH`：固定窗口尺寸（截图可复现；也给持久化尺寸一个干净的覆盖）
+    let size_arg = args
+        .iter()
+        .position(|a| a == "--size")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+        });
     let shot = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1).cloned());
     let shot_frames = args
         .iter()
@@ -898,12 +1671,16 @@ fn main() -> eframe::Result<()> {
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
         .unwrap_or(30usize);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1320.0, 860.0]),
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size_arg.unwrap_or([1320.0, 860.0])),
         ..Default::default()
     };
+    if size_arg.is_some() {
+        options.persist_window = false; // 指定了尺寸就别让上次记住的尺寸盖掉它
+    }
     eframe::run_native("Skyhook 3D", options, Box::new(move |cc| {
-        let mut app = App::new(cc, Mode::Short, oop);
+        let mut app = App::new(cc, Mode::Short, oop, bare);
         app.shot = shot;
         app.shot_frames = shot_frames;
         Ok(Box::new(app))
@@ -911,9 +1688,9 @@ fn main() -> eframe::Result<()> {
 }
 
 impl App {
-    fn new_dummy(oop: bool) -> Self {
+    fn new_dummy(oop: bool, bare: bool) -> Self {
         Self {
-            sim: Sim::new(Mode::Short, oop),
+            sim: Sim::new(Mode::Short, oop, bare),
             paused: false,
             speed: 20.0,
             hist: Vec::new(),
@@ -925,6 +1702,22 @@ impl App {
             shot_frames: 30,
             yaw: YAW_DEFAULT,
             pitch: PITCH_DEFAULT,
+            tyaw: TYAW_DEFAULT,
+            tpitch: TPITCH_DEFAULT,
+            p_t_hub: true,
+            p_l0: true,
+            p_e: true,
+            p_spec: true,
+            placed: [true; 4],
+            last_screen: egui::Vec2::ZERO,
+            view_area: egui::Rect::NOTHING,
+            prev_show: [true; 4],
+            last_rects: [egui::Rect::NOTHING; 4],
+            settle: 150,
+            areas_reset: false,
         }
     }
 }
+// layout v3
+// v4
+// v5
