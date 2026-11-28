@@ -474,10 +474,21 @@ fn view(ui: &mut egui::Ui, title: &str, w: f32, h: f32, f: impl FnOnce(&mut egui
     });
 }
 
+impl App {
+    /// 每帧推进：暂停时不动，否则走 `speed * 50` 个物理步。
+    /// `update()` 和 `--selftest` 都走这一条路径，避免"自检能跑、窗口不动"这种偏差。
+    fn tick(&mut self) {
+        if !self.paused {
+            self.advance((self.speed * FRAME_STEPS as f64) as usize);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick();
         ctx.request_repaint(); // 连续动画
-        egui::TopBottomPanel::top("controls").show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(2.0);
             self.ui(ui);
         });
@@ -499,9 +510,9 @@ fn main() -> eframe::Result<()> {
         let w_lat = ctx.fonts(|f| f.glyph_width(&egui::FontId::proportional(14.0), 'A'));
         println!("CJK 字体: {:?}  '中' 宽 {:.2}px, 'A' 宽 {:.2}px", font, w_cjk, w_lat);
         for _ in 0..n {
-            app.advance((app.speed * FRAME_STEPS as f64) as usize);
+            app.tick();
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::TopBottomPanel::top("controls").show(ctx, |ui| app.ui(ui));
+                egui::CentralPanel::default().show(ctx, |ui| app.ui(ui));
             });
         }
         let s = app.sim.snap();
