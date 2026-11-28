@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "skyhook-core"
 version = "0.1.0"
+
+[[package]]
+name = "skyhook-wasm"
+version = "0.1.0"
+dependencies = [
+ "skyhook-core",
+]

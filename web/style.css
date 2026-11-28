@@ -1,0 +1,57 @@
+/* 零依赖样式：整页 grid，三视口一行 + 图表条 + HUD + 控制条 */
+* { box-sizing: border-box; }
+
+html, body { margin: 0; height: 100%; }
+
+body {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) 192px auto auto;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #05070d;
+  color: #cfe3ff;
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow: hidden;
+}
+
+header { display: flex; align-items: baseline; gap: 12px; }
+h1 { margin: 0; font-size: 15px; letter-spacing: .04em; color: #eaf4ff; }
+h1 + .sub, .sub { font-size: 11px; color: #6f8bab; }
+
+#views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; min-height: 0; }
+
+figure {
+  margin: 0; display: flex; flex-direction: column;
+  min-width: 0; min-height: 0;
+  background: #080c15; border: 1px solid #17233a; border-radius: 6px; overflow: hidden;
+}
+
+figure canvas { display: block; flex: 1 1 auto; width: 100%; min-height: 0; }
+
+figcaption {
+  flex: none; padding: 3px 8px; font-size: 11px; color: #7f9cbd;
+  border-top: 1px solid #131d2f; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+#charts { position: relative; min-height: 0; background: #080c15; border: 1px solid #17233a; border-radius: 6px; overflow: hidden; }
+#charts canvas { display: block; width: 100%; height: 100%; }
+
+#hud { white-space: pre; font-size: 12px; color: #b9d7ff; min-height: 2.8em; }
+
+#controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+
+button, select {
+  font: inherit; font-size: 12px;
+  color: #cfe3ff; background: #12203a; border: 1px solid #24395c; border-radius: 5px;
+  padding: 3px 9px; cursor: pointer;
+}
+button:hover { background: #1b3054; }
+button:active { background: #24406e; }
+select { padding: 2px 4px; }
+
+label { font-size: 12px; color: #a9c6e6; }
+label.chk { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; }
+input[type=checkbox] { accent-color: #3fa66a; margin: 0; }
+
+#status { margin-left: auto; font-size: 11px; color: #5d7797; }
+#status.err { color: #ff7f7f; }

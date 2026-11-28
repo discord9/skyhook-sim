@@ -35,6 +35,15 @@ python3 scripts/check_long.py          # 15 acceptance checks on the long run
 python3 scripts/check_rendezvous.py    # RFC-0001 2.3: nine-point sweep + no side effects
 ```
 
+### Browser demo (wasm, no JS dependencies)
+
+```bash
+python3 scripts/build_web.py          # cargo build -> web/skyhook_wasm.wasm (58 KB)
+python3 -m http.server 8801 --directory web   # open http://127.0.0.1:8801/index.html
+python3 scripts/bundle_single_html.py # -> web/skyhook_demo.html (single file, file:// safe)
+python3 web/verify_headless.py --url http://127.0.0.1:8801/index.html --frames 90 --speed 20
+```
+
 ## What each scenario shows
 
 **Short run (300 s).** The tether starts in the gravity+centrifugal equilibrium
@@ -56,6 +65,24 @@ cerebellum's phase mode trims the cable (fed by an online secant solver on the s
 along-track miss) and catches it: **16.0 m miss, 1.65 m/s closing speed**. The nine-point
 sweep (15…30° and −15…−30°) captures every case with 2–26 m of miss in 2–4 solver
 evaluations each.
+
+## Browser demo
+
+`crates/skyhook-wasm` exposes the core through a raw C ABI (no wasm-bindgen, zero imports) and a
+single flat `Float64Array` snapshot per frame. `web/` is a zero-build ES-module page with three
+viewports that solve the five-orders-of-magnitude scale problem:
+
+* **macro orbit** — Earth, the 520 km orbit circle and the 100 km tether at true scale, plus the
+  hub thrust arrow (so the brain's prograde/retrograde switching is visible);
+* **co-rotating tether** — camera locked to the hub→tip chord, segments heat-coloured by
+  `T / T_nom`, normal bending exaggerated 50x;
+* **2 km end-game scope** — the tip on a 100 m grid, with capture/release markers;
+* **charts** — rolling `T_hub`, `L0` and eccentricity strips;
+* controls for speed (1x/5x/20x), capture now, release 2 t / 5 t and the three control layers.
+
+`scripts/bundle_single_html.py` inlines the wasm as base64 into one 104 KB HTML that runs from
+`file://` with zero network requests. The headless harness (`web/verify_headless.py`) drives real
+Firefox, posts the HUD text and canvas PNGs back, and fails on any console error.
 
 ## Design notes worth knowing
 

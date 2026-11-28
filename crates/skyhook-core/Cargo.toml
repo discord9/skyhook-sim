@@ -4,4 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "2D rotating skyhook: bead-spring tether, hierarchical control, rendezvous campaign. Zero dependencies."
 
+[features]
+# 交会战役（预扫描/载荷/在线射击/CSV）——CLI 默认开，wasm 端关掉以缩小产物
+default = ["campaign"]
+campaign = []
+
 [dependencies]

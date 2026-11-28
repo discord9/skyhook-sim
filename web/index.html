@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skyhook 天钩演示 — RFC-0001 Phase 3</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Skyhook 天钩：捕获 / 抛载</h1>
+  <span class="sub">RFC-0001 Phase 3 · wasm 物理核心 · 零构建 ES module</span>
+</header>
+
+<main id="views">
+  <figure>
+    <canvas id="c-macro"></canvas>
+    <figcaption>宏观轨道 · 地球与 520 km 轨道圈 · 系绳同比例尺</figcaption>
+  </figure>
+  <figure>
+    <canvas id="c-tether"></canvas>
+    <figcaption>随动系绳视角 · 弦水平锁定 · 法向弯曲 ×50</figcaption>
+  </figure>
+  <figure>
+    <canvas id="c-scope"></canvas>
+    <figcaption>末端视场 2 km × 2 km · 100 m 网格 · 末两段</figcaption>
+  </figure>
+</main>
+
+<section id="charts">
+  <canvas id="c-chart"></canvas>
+</section>
+
+<div id="hud">加载 skyhook_wasm.wasm …</div>
+
+<div id="controls">
+  <button id="btn-play">暂停</button>
+  <label>速度
+    <select id="sel-speed">
+      <option value="1">1× · 50 步/帧</option>
+      <option value="5">5× · 250 步/帧</option>
+      <option value="20">20× · 1000 步/帧</option>
+    </select>
+  </label>
+  <button id="btn-capture">立即捕获 2 t</button>
+  <button id="btn-rel2">抛载 2 t</button>
+  <button id="btn-rel5">抛载 5 t</button>
+  <label class="chk"><input type="checkbox" id="chk-spinal" checked>脊髓</label>
+  <label class="chk"><input type="checkbox" id="chk-cerebellum" checked>小脑</label>
+  <label class="chk"><input type="checkbox" id="chk-brain" checked>大脑</label>
+  <button id="btn-reset">重置</button>
+  <span id="status"></span>
+</div>
+
+<!-- wasm-b64：单文件构建（scripts/bundle_single_html.py）把 wasm 以 base64 注进这里；
+     服务式加载时该标签为空，app.js 回退到 fetch('skyhook_wasm.wasm')。 -->
+<script id="wasm-b64" type="application/octet-stream"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

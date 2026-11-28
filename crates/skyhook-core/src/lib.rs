@@ -6,4 +6,5 @@
 
 pub mod control;
 pub mod physics;
+#[cfg(feature = "campaign")]
 pub mod rendezvous;

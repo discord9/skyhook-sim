@@ -1,0 +1,11 @@
+[package]
+name = "skyhook-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Raw C-ABI shim (no wasm-bindgen) exposing skyhook-core to a browser via a flat f64 snapshot."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+skyhook-core = { path = "../skyhook-core", default-features = false }

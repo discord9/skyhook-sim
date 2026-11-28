@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Skyhook headless 验证宿主</title>
+<style>html, body { margin: 0; background: #000; } iframe { width: 100vw; height: 100vh; border: 0; display: block; }</style>
+</head>
+<body>
+<!-- 逐个子跑：把 index.html 装进同源 iframe，参数透传给它自己的 ?verify= 钩子；
+     每一跑通过 postMessage('verify:<label>') 回来，再切下一跑。
+     （file:// 下 iframe 的 contentDocument 读不到，所以单跑场景直接由 verify_headless.py 打开目标页） -->
+<iframe id="f"></iframe>
+<script>
+const q = new URLSearchParams(location.search);
+const report = q.get('report') || '';
+const dir = q.get('dir') || 'index.html';
+const frames = q.get('frames') || '45';
+const speed = q.get('speed') || '20';
+const runs = (q.get('runs') || 'default').split(',').filter(Boolean);
+const f = document.getElementById('f');
+let i = 0, timer = 0;
+
+function next() {
+  clearTimeout(timer);
+  if (i >= runs.length) { location.hash = 'done'; return; }
+  const label = runs[i++];
+  f.src = `${dir}?verify=${encodeURIComponent(report)}&scenario=${encodeURIComponent(label)}`
+        + `&label=${encodeURIComponent(label)}&frames=${frames}&speed=${speed}`;
+  timer = setTimeout(next, 30000);                 // 兜底：没收到 postMessage 也往下走
+}
+addEventListener('message', (e) => {
+  if (typeof e.data === 'string' && e.data.startsWith('verify:')) next();
+});
+next();
+</script>
+</body>
+</html>
