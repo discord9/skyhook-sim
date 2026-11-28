@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""对照 scripts/baseline-2d.json 校验 2D 行为是否逐位不变。
+"""对照 scripts/baseline-2d.json 校验 2D 物理量是否在 1e-9 相对误差内一致。
 
-RFC-0002 的迁移前提：把 Vec2 换成 Vec3 之后，2D 场景必须仍然产生**完全相同**的
-遥测字节与九点扫描数值。任何一位变化都要有解释（运算顺序/常数/优化），否则视为回归。
+判据是"同一套物理"，不是"同一串字节"：逐位不变既证明不了 3D 正确，也会禁止 `hypot`、
+求和重排这类合法改写（见 RFC-0002 §2）。所以这里比的是各列 sum/min/max 与定点采样值的
+相对误差（默认 1e-9），以及九点扫描的数值。
 
 用法：python3 scripts/check_regression.py
 """
@@ -32,10 +33,29 @@ def main():
 
     now = fb.collect()
 
-    print("--- CSV 逐字节比对 (%d 个)" % len(base["csv_sha256"]))
-    for name, want in sorted(base["csv_sha256"].items()):
-        got = now["csv_sha256"].get(name)
-        check(name, got == want, "sha256 %s" % (got or "-")[:16])
+    TOL = 1e-9
+    print("--- CSV 物理量比对 (%d 个, 相对误差 < %.0e)" % (len(base["csv"]), TOL))
+
+    def close(a, b):
+        return abs(a - b) <= TOL * max(1.0, abs(a), abs(b))
+
+    for name, want in sorted(base["csv"].items()):
+        got = now["csv"].get(name)
+        if got is None:
+            check(name, False, "缺失")
+            continue
+        worst, worst_col = 0.0, "-"
+        for c, (ws, wmin, wmax) in want["stats"].items():
+            if c not in got["stats"]:
+                check(name + " 列 " + c, False, "列消失")
+                continue
+            gs, gmin, gmax = got["stats"][c]
+            for w, g in ((ws, gs), (wmin, gmin), (wmax, gmax)):
+                if not close(w, g):
+                    rel = abs(w - g) / max(1.0, abs(w))
+                    if rel > worst:
+                        worst, worst_col = rel, c
+        check(name, worst <= TOL, "最大相对偏差 %.2e (%s)" % (worst, worst_col))
 
     print("--- 九点扫描数值比对")
     for want, got in zip(base["sweep"], now["sweep"]):

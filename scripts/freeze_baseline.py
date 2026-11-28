@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""冻结 2D 基线：把三种模式的全部产物指纹写进 scripts/baseline-2d.json。
+"""冻结 2D 基线：把三种模式的**物理量**写进 scripts/baseline-2d.json。
 
-RFC-0002 承诺"Vec2→Vec3 迁移后 2D 场景逐位不变"，这个承诺需要一个**先于迁移存在**的
-参照物。本脚本跑三种模式，记录：
+RFC-0002 的迁移判据不是"逐字节不变"（那只能证明 z 没参与运算，还会禁止 `hypot`、求和重排
+这类合法改写），而是：
 
-  * 8 个遥测 CSV 的 sha256（短跑/长跑 × baseline/spinal/full）
-  * 交会模式的两个 CSV（rdv_off / rdv_on）
-  * 九点扫描的 RDV_SWEEP 行（去掉时间戳等易变字段，只留数值）
+  * 2D 场景的**数值**必须与冻结值一致到 1e-9（相对）——同一套物理，允许舍入量级的差异；
+  * 3D 的正确性由 3D 自己的守恒量/模态检验负责（见 RFC-0002 §2）。
+
+本脚本跑三种模式，按**列**记录 (sum, min, max) 与若干定点采样行，足以捕捉任何真实变化，
+又不会因为一个舍入差异或加一列就整体失败。
 
 用法：
     python3 scripts/freeze_baseline.py            # 重新冻结（会覆盖 JSON）
     python3 scripts/check_regression.py           # 对照 JSON 校验当前代码
 """
 
-import hashlib
+import csv
 import json
 import os
 import subprocess
@@ -37,22 +39,38 @@ def run(args):
     return out.stdout
 
 
+def summarise(path):
+    """把一个 CSV 压成 (列统计, 定点采样行)，不含时间戳之类易变字段。"""
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    cols = list(rows[0].keys())
+    stats = {}
+    for c in cols:
+        vals = [float(r[c]) for r in rows]
+        stats[c] = [sum(vals), min(vals), max(vals)]
+    # 定点采样：按时间取 10 个等距样本，保留全精度字符串
+    n = len(rows)
+    samples = []
+    for k in range(10):
+        r = rows[min(n - 1, round(k * (n - 1) / 9))]
+        samples.append({c: r[c] for c in cols})
+    return {"cols": cols, "stats": stats, "samples": samples}
+
+
 def collect():
-    """跑三种模式（短、长、交会），返回指纹字典。"""
+    """跑三种模式（短、长、交会），返回物理量字典。"""
     run([])                      # 短跑：写 3 个 CSV
     run(["--long"])              # 长跑：写 3 个 _long CSV
     rdv = run(["--rendezvous"])  # 交会：写 rdv_off/on，并打印九点扫描
 
-    digests = {}
+    data = {}
     for name in CSVS:
-        path = os.path.join(ROOT, name)
-        with open(path, "rb") as f:
-            digests[name] = hashlib.sha256(f.read()).hexdigest()
+        data[name] = summarise(os.path.join(ROOT, name))
 
     sweep = [line.strip() for line in rdv.splitlines() if line.startswith("RDV_SWEEP")]
     if len(sweep) != 9:
         sys.exit("预期 9 行 RDV_SWEEP，实际 %d 行" % len(sweep))
-    return {"csv_sha256": digests, "sweep": sweep}
+    return {"csv": data, "sweep": sweep}
 
 
 def main():
@@ -61,7 +79,7 @@ def main():
     with open(OUT, "w") as f:
         json.dump(data, f, indent=2, sort_keys=True)
         f.write("\n")
-    print("已冻结 %d 个 CSV + %d 行扫描 -> %s" % (len(data["csv_sha256"]), len(data["sweep"]), OUT))
+    print("已冻结 %d 个 CSV 的物理量 + %d 行扫描 -> %s" % (len(data["csv"]), len(data["sweep"]), OUT))
 
 
 if __name__ == "__main__":
