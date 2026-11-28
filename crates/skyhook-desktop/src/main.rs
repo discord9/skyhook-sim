@@ -145,6 +145,29 @@ impl Sim {
     }
 }
 
+/// egui 自带字体只有拉丁字形，中文会渲染成豆腐块（□□□）。这里把系统里的 CJK 字体
+/// 追加为**回退**字体：拉丁仍走默认字体（字形更好看），缺字时落到中文字体。
+fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+    ];
+    for path in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("cjk".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        return Some((*path).to_string());
+    }
+    None
+}
+
 struct App {
     sim: Sim,
     paused: bool,
@@ -154,7 +177,8 @@ struct App {
 }
 
 impl App {
-    fn new(_cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
+        install_cjk_font(&cc.egui_ctx);
         Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9 }
     }
 
@@ -466,7 +490,14 @@ fn main() -> eframe::Result<()> {
     if let Some(i) = selftest {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let ctx = egui::Context::default();
+        let font = install_cjk_font(&ctx);
         let mut app = App::new_dummy();
+        // 中文字形是否真的进来：'中' 的宽度应接近整字宽（全角），而不是回退豆腐块的窄框。
+        // egui 要跑过一帧才建立字体表，所以先空转一帧再查询。
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let w_cjk = ctx.fonts(|f| f.glyph_width(&egui::FontId::proportional(14.0), '中'));
+        let w_lat = ctx.fonts(|f| f.glyph_width(&egui::FontId::proportional(14.0), 'A'));
+        println!("CJK 字体: {:?}  '中' 宽 {:.2}px, 'A' 宽 {:.2}px", font, w_cjk, w_lat);
         for _ in 0..n {
             app.advance((app.speed * FRAME_STEPS as f64) as usize);
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
