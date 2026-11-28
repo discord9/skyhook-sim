@@ -1,0 +1,12 @@
+[package]
+name = "skyhook-serve"
+version = "0.1.0"
+edition = "2021"
+description = "Native dev server for the skyhook web page: static files + SSE snapshot stream + JSON control."
+
+[[bin]]
+name = "skyhook-serve"
+path = "src/main.rs"
+
+[dependencies]
+skyhook-core = { path = "../skyhook-core" }

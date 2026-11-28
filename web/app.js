@@ -7,6 +7,10 @@
 //   [48] 主站半径  [49] 末端半径  [50] 末端角  [51] T_hub/T_nom  [52..55) 三层开关  [55] 末端质量
 
 const WASM_URL = 'skyhook_wasm.wasm';
+// 数据源：缺省走浏览器内 wasm（发布物/单文件版）；?src=native 时由 skyhook-serve 推流。
+const QS = new URLSearchParams(location.search);
+const SRC = QS.get('src') === 'native' ? 'native' : 'wasm';
+const NATIVE_MODE = QS.get('mode') === 'long' ? 'long' : 'short';
 const R_EARTH = 6.371e6;                 // 与 skyhook-core::physics 一致
 const SPEEDS = { 1: 50, 5: 250, 20: 1000 }; // 每帧物理步数（dt = 10 ms/步）
 const HISTORY_MS = 30_000;               // （保留）墙钟参考
@@ -66,8 +70,15 @@ function initViews() {
   addEventListener('resize', fitViews);
 }
 
-const snapshot = () => new Float64Array(
-  S.ex.memory.buffer, S.ex.sim_snapshot_ptr(S.sim) >>> 0, S.ex.sim_snapshot_len(S.sim));
+const snapshot = () => S.be.snapshot();
+
+function hexToF64(hex) {
+  const n = hex.length >> 1;
+  if (n !== 56 * 8) throw new Error('快照长度不对: ' + n + ' 字节');
+  const bytes = new Uint8Array(n);
+  for (let i = 0; i < n; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return new Float64Array(bytes.buffer);
+}
 
 const nx = (s, i) => s[16 + 2 * i];
 const ny = (s, i) => s[17 + 2 * i];
@@ -404,8 +415,7 @@ function detectEvents(s, now) {
 
 // ---------------------------------------------------------------- 控制 + 自动化 API
 function applyControls() {
-  S.ex.sim_set_controls(S.sim, $('chk-spinal').checked ? 1 : 0,
-    $('chk-cerebellum').checked ? 1 : 0, $('chk-brain').checked ? 1 : 0);
+  S.be.setControls($('chk-spinal').checked, $('chk-cerebellum').checked, $('chk-brain').checked);
 }
 
 function sampleNow() {
@@ -423,24 +433,73 @@ function sampleNow() {
 
 const shots = () => Object.fromEntries(Object.entries(views).map(([k, v]) => [k, v.canvas.toDataURL('image/png')]));
 
+// ---------------------------------------------------------------- 后端：wasm 直读 / 原生 SSE
+function wasmBackend(ex, sim) {
+  return {
+    kind: 'wasm',
+    step(n) { if (S.running) ex.sim_step_n(sim, n); },
+    snapshot: () => new Float64Array(ex.memory.buffer, ex.sim_snapshot_ptr(sim) >>> 0, ex.sim_snapshot_len(sim)),
+    capture: (m, dx, dy) => ex.sim_capture(sim, m, dx, dy),
+    release: (m) => ex.sim_release(sim, m),
+    setControls: (sp, ce, br) => ex.sim_set_controls(sim, sp ? 1 : 0, ce ? 1 : 0, br ? 1 : 0),
+    setAutoCapture: (on) => ex.sim_set_auto_capture(sim, on ? 1 : 0),
+    setSpeed: () => {},
+    setPaused: () => {},
+    reset: () => ex.sim_reset(sim),
+    free: () => { try { ex.sim_free(sim); } catch { /* 卸载时忽略 */ } },
+  };
+}
+
+function nativeBackend() {
+  let snap = new Float64Array(56);
+  const ctl = (body) => fetch('/control', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }).catch((e) => err('control', String(e)));
+  const speedX = () => Number($('sel-speed')?.value) || 20;
+  const es = new EventSource(`/stream?mode=${NATIVE_MODE}&speed=${speedX()}`);
+  es.onmessage = (ev) => { try { snap = hexToF64(ev.data); } catch (e) { err('sse', String(e)); } };
+  es.onerror = () => { /* EventSource 自己会重连；断线时页面保持最后一帧 */ };
+  return {
+    kind: 'native',
+    step() {},                                     // 服务端推进，页面只渲染
+    snapshot: () => snap,
+    capture: (m, dx, dy) => ctl({ cmd: 'capture', mass: m, dvx: dx, dvy: dy }),
+    release: (m) => ctl({ cmd: 'release', mass: m }),
+    setControls: (sp, ce, br) => ctl({ cmd: 'layers', spinal: sp, cerebellum: ce, brain: br }),
+    setAutoCapture: (on) => ctl({ cmd: 'auto_capture', on: !!on }),
+    setSpeed: (x) => ctl({ cmd: 'speed', speed: x }),
+    setPaused: (p) => ctl({ cmd: p ? 'pause' : 'resume' }),
+    reset: () => ctl({ cmd: 'reset' }),
+    free: () => es.close(),
+  };
+}
+
 const api = {
   frames: () => S.frames,
   hud: () => hudEl.textContent,
   sample: sampleNow,
   shots,
   errors: () => S.errors,
-  setRunning(on) { S.running = !!on; $('btn-play').textContent = on ? '暂停' : '播放'; },
-  setSpeed(x) { S.steps = SPEEDS[x] || 50; $('sel-speed').value = String(x); },
+  setRunning(on) {
+    S.running = !!on;
+    $('btn-play').textContent = on ? '暂停' : '播放';
+    S.be?.setPaused?.(!S.running);
+  },
+  setSpeed(x) {
+    S.steps = SPEEDS[x] || 50;
+    $('sel-speed').value = String(x);
+    S.be?.setSpeed?.(Number(x) || 1);
+  },
   setControls(patch) {
     for (const k of ['spinal', 'cerebellum', 'brain']) {
       if (k in patch) $('chk-' + k).checked = !!patch[k];
     }
     applyControls();
   },
-  setAutoCapture(on) { S.ex.sim_set_auto_capture(S.sim, on ? 1 : 0); },
-  capture(kg = 2000, dvx = 0, dvy = 0) { S.ex.sim_capture(S.sim, kg, dvx, dvy); },
-  release(kg = 2000) { S.ex.sim_release(S.sim, kg); },
-  reset() { S.ex.sim_reset(S.sim); S.hist.length = 0; S.flash = null; S.prevCap = S.prevRel = S.prevPay = 0; },
+  setAutoCapture(on) { S.be.setAutoCapture(on); },
+  capture(kg = 2000, dvx = 0, dvy = 0) { S.be.capture(kg, dvx, dvy); },
+  release(kg = 2000) { S.be.release(kg); },
+  reset() { S.be.reset(); S.hist.length = 0; S.flash = null; S.prevCap = S.prevRel = S.prevPay = 0; },
 };
 window.__skyhook = api;
 
@@ -514,7 +573,7 @@ function installHarness() {
 // ---------------------------------------------------------------- 主循环
 function frame(now) {
   try {
-    if (S.running) S.ex.sim_step_n(S.sim, S.steps);
+    S.be.step(S.steps);
     const s = snapshot();
     S.frames++;
     S.sampleBuf.set(s);
@@ -525,7 +584,7 @@ function frame(now) {
     drawScope(s, now);
     drawCharts(now);
     hudEl.textContent = hudText(s);
-    statusEl.textContent = `#${S.frames} · ${S.steps} 步/帧 · ${S.running ? '运行' : '暂停'}`;
+    statusEl.textContent = `#${S.frames} · ${S.steps} 步/帧 · ${S.running ? '运行' : '暂停'} · ${S.be.kind === 'native' ? '原生 SSE' + (NATIVE_MODE === 'long' ? '/long' : '/short') : 'wasm'}`;
     harnessTick(now);
   } catch (e) {
     statusEl.textContent = 'ERROR: ' + (e && e.message ? e.message : e);
@@ -537,16 +596,22 @@ function frame(now) {
 }
 
 async function boot() {
-  const { instance } = await loadWasm();
-  const ex = instance.exports;
-  for (const k of ['sim_new', 'sim_free', 'sim_reset', 'sim_step_n', 'sim_capture', 'sim_release',
-    'sim_set_controls', 'sim_set_auto_capture', 'sim_snapshot_ptr', 'sim_snapshot_len']) {
-    if (typeof ex[k] !== 'function') throw new Error('wasm 缺少导出 ' + k);
+  if (SRC === 'native') {
+    if (!('EventSource' in window)) throw new Error('浏览器不支持 EventSource');
+    S.be = nativeBackend();
+  } else {
+    const { instance } = await loadWasm();
+    const ex = instance.exports;
+    for (const k of ['sim_new', 'sim_free', 'sim_reset', 'sim_step_n', 'sim_capture', 'sim_release',
+      'sim_set_controls', 'sim_set_auto_capture', 'sim_snapshot_ptr', 'sim_snapshot_len']) {
+      if (typeof ex[k] !== 'function') throw new Error('wasm 缺少导出 ' + k);
+    }
+    S.ex = ex;
+    S.sim = ex.sim_new();
+    if (!S.sim) throw new Error('sim_new 返回空句柄');
+    S.be = wasmBackend(ex, S.sim);
+    addEventListener('pagehide', () => S.be.free());
   }
-  S.ex = ex;
-  S.sim = ex.sim_new();
-  if (!S.sim) throw new Error('sim_new 返回空句柄');
-  addEventListener('pagehide', () => { try { ex.sim_free(S.sim); } catch { /* 页面卸载时忽略 */ } });
 
   initViews();
   wireControls();

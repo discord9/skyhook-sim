@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/skyhook-core", "crates/skyhook-cli", "crates/skyhook-wasm"]
+members = ["crates/skyhook-core", "crates/skyhook-cli", "crates/skyhook-wasm", "crates/skyhook-serve"]
 # 让根目录的 `cargo run --release` 直接跑 CLI（否则 workspace 无法选择目标）
 default-members = ["crates/skyhook-cli"]
 
