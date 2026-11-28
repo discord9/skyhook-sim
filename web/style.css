@@ -27,6 +27,9 @@ figure {
 }
 
 figure canvas { display: block; flex: 1 1 auto; width: 100%; min-height: 0; }
+/* 宏观视口可拖拽改 yaw/pitch（触屏也要能用，所以禁掉默认手势） */
+#c-macro { touch-action: none; cursor: grab; }
+#c-macro:active { cursor: grabbing; }
 
 figcaption {
   flex: none; padding: 3px 8px; font-size: 11px; color: #7f9cbd;
@@ -36,7 +39,7 @@ figcaption {
 #charts { position: relative; min-height: 0; background: #080c15; border: 1px solid #17233a; border-radius: 6px; overflow: hidden; }
 #charts canvas { display: block; width: 100%; height: 100%; }
 
-#hud { white-space: pre; font-size: 12px; color: #b9d7ff; min-height: 2.8em; }
+#hud { white-space: pre; font-size: 12px; color: #b9d7ff; min-height: 4.2em; }
 
 #controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 

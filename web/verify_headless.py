@@ -177,7 +177,9 @@ def print_report(report, saved):
     samples = report.get("samples") or []
     if samples:
         print("时间序列（页内采样）:")
-        keys = ["f", "t", "thub", "tmin", "tmax", "a_alt", "ecc", "payload", "captured", "released", "thrust"]
+        # zmax/zpeak/ztip 来自 Phase D 追加的 56..67 槽（面外场景的非零证据就在这里）
+        keys = ["f", "t", "thub", "tmin", "tmax", "a_alt", "ecc", "payload", "captured", "released",
+                "thrust", "oop", "zmax", "zpeak", "ztip"]
         print("  " + " ".join(k.rjust(8) for k in keys))
         for s in samples:
             print("  " + " ".join(str(s.get(k)).rjust(8) for k in keys))

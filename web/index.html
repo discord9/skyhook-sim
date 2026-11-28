@@ -3,23 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Skyhook 天钩演示 — RFC-0001 Phase 3</title>
+<title>Skyhook 天钩演示 — RFC-0001 Phase 3 + RFC-0002 Phase D</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
   <h1>Skyhook 天钩：捕获 / 抛载</h1>
-  <span class="sub">RFC-0001 Phase 3 · wasm 物理核心 · 零构建 ES module</span>
+  <span class="sub">RFC-0001 Phase 3 · RFC-0002 Phase D 面外模态 · wasm 物理核心 · 零构建 ES module</span>
 </header>
 
 <main id="views">
   <figure>
     <canvas id="c-macro"></canvas>
-    <figcaption>宏观轨道 · 地球与 520 km 轨道圈 · 系绳同比例尺</figcaption>
+    <figcaption>宏观轨道 · 斜视 3D 投影（拖拽改 yaw/pitch）· 地球与 520 km 轨道圈 · 面外位移放大后印在画面与 HUD</figcaption>
   </figure>
   <figure>
     <canvas id="c-tether"></canvas>
-    <figcaption>随动系绳视角 · 弦水平锁定 · 法向弯曲 ×50</figcaption>
+    <figcaption>随动系绳视角 · 弦水平锁定 · 上：面内弯曲 ×50 · 下：面外 z 对弧长 ×260</figcaption>
   </figure>
   <figure>
     <canvas id="c-scope"></canvas>
@@ -48,6 +48,7 @@
   <label class="chk"><input type="checkbox" id="chk-spinal" checked>脊髓</label>
   <label class="chk"><input type="checkbox" id="chk-cerebellum" checked>小脑</label>
   <label class="chk"><input type="checkbox" id="chk-brain" checked>大脑</label>
+  <label class="chk"><input type="checkbox" id="chk-oop">面外冲击 1 m/s</label>
   <button id="btn-reset">重置</button>
   <span id="status"></span>
 </div>
