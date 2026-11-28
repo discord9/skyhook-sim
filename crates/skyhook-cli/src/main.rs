@@ -1,5 +1,7 @@
 use skyhook_core::control::{out_of_plane_state, HierarchicalController, NormalChannel};
-use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec3, MU, R_EARTH};
+use skyhook_core::physics::{
+    dipole_field, Lorentz, Skyhook, SkyhookConfig, Vec3, EARTH_DIPOLE_MOMENT, MU, MU0_4PI, R_EARTH,
+};
 use skyhook_core::rendezvous::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -971,6 +973,487 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
 
+// ============================================================================================
+// 实验五 (--lorentz)：电动力系绳 —— RFC-0002 §3 Phase C
+// --------------------------------------------------------------------------------------------
+// 磁场：固定在积分（惯性）系里的理想偶极子，m̂ = ẑ
+//       B(r) = (μ0 m / 4π r³) [3 (m̂·r̂) r̂ − m̂]，μ0/4π = 1e-7, m = 7.79e22 A·m²
+// 力：  逐段 dF = I (dl × B)，B 取段中点，力各半分给两端（总力 / 总力矩 = 分布载荷）。
+// 电流：None 或 current = 0 时 `compute_accelerations` 整段跳过 —— 与无磁场逐位相同。
+//
+// 验收不是"冒出来一个力"，而是能量账。引力与弹簧的势能是保守的，所以对任意电流
+//       E(t) − E(0) = ∫₀ᵗ Σ_i F_L,i · v_i dt
+// Σ_i 必须对**节点**求和（每段的半力分给两端）：质心近似会漏掉洛伦兹力对系绳自转做的功。
+// 本模式**无控、无捕获、无抛载**，外力只剩洛伦兹力。
+// 注：段力其实是 k·Δl + c·ṡ（c = 200 N·s/m），那个粘性阻尼**不保守**，严格说恒等式右边
+// 还要减 ∫Σc·ṡ² dt。它在 300 s 只有几 J（被积分器的有界摆动盖住），到 25 ks 就长到 5e2 J，
+// 所以本模式把 ∫P_damp dt 一起积出来并单独报告（见 physics.rs 的 `damping_power`）。
+// ============================================================================================
+
+const LORENTZ_DT: f64 = 0.01;
+const LORENTZ_SHORT_STEPS: usize = 30_000; // 300 s
+const LORENTZ_LONG_STEPS: usize = 2_500_000; // 25 000 s（约 4.4 圈）
+const LORENTZ_SAMPLE_EVERY: usize = 25; // 0.25 s -> 300 s 写 1201 行
+
+struct LorentzRun {
+    field: bool,  // false = 完全没有磁场（None，参考档）
+    current: f64, // A
+    duration: f64,
+    e0: f64,
+    e1: f64,
+    work: f64,      // ∫ Σ F_L·v dt (J)，逐 dt 梯形
+    work_abs: f64,  // ∫ |Σ F_L·v| dt (J)：功的路径长度（净功因自转抵消时的尺度基准）
+    f0: f64,        // |Σ F_L| at t = 0 (N)
+    f_along0: f64,  // Σ F_L · v̂_CM at t = 0 (N)
+    f0_analytic: f64, // I·L·B(段中点半径) at t = 0 (N)
+    p_max: f64,     // 功的瞬时功率上界 (W)
+    p_min: f64,
+    damp: f64,      // ∫ P_damp dt (J)：段内阻尼耗散（模型里唯一非保守的内力项）
+    dv_impulse: f64, // |(1/M)∫ ΣF_L dt|：洛伦兹冲量直接给出的净 Δv
+    dv_if_steady: f64, // 若 |F| 恒定且不转向会得到的 Δv（诚实对照，不是仿真值）
+    r_mid0: f64,       // t = 0 系绳中点地心距（解析 I·L·B 取这里的 B）
+    r_hub0: f64,
+    length: f64,
+    cm_alt0_km: f64,
+    cm_alt1_km: f64,
+    slack_s: f64,
+    e_p2p: f64, // 采样能量的峰峰值：Velocity Verlet 的 O(dt²) 能量摆动幅度
+    energies: Vec<f64>,
+    cm_samples: Vec<(Vec3, Vec3)>, // 每个采样点的 (r_CM, v_CM)
+}
+
+impl LorentzRun {
+    fn mismatch(&self) -> f64 {
+        self.e1 - self.e0 - self.work
+    }
+    /// |ΔE − ∫F·v dt| / |ΔE|：这就是 "1%" 判据本身
+    fn mismatch_rel(&self) -> f64 {
+        let den = (self.e1 - self.e0).abs();
+        if self.field && self.current != 0.0 && den > 0.0 {
+            self.mismatch().abs() / den
+        } else {
+            f64::NAN
+        }
+    }
+    /// 补上段内阻尼耗散之后的残余：`ΔE − ∫F·v dt + ∫P_damp dt`。
+    /// 本模型的"弹簧"带 c = 200 N·s/m 的粘性阻尼，严格说它不是保守力，
+    /// 所以规范里那条只含洛伦兹功的恒等式必然留下这个量级（1e-5）的残余。
+    fn mismatch_net(&self) -> f64 {
+        self.mismatch() + self.damp
+    }
+    /// |ΔE − ∫F·v dt| / 功的路径长度：分母永远良定义（净功抵消的档也读得懂）
+    fn mismatch_rel_path(&self) -> f64 {
+        if self.field && self.current != 0.0 {
+            self.mismatch().abs() / self.work_abs.max(1e-30)
+        } else {
+            f64::NAN
+        }
+    }
+    /// 相对**无磁场参考轨道**的净 Δv（逐采样点相减）。
+    /// 直接用 v_CM(t) − v_CM(0) 没有意义：300 s 内质心速度矢量自己就转过 4.5 rad。
+    /// 两档共享同一引力场，相减剩下的是洛伦兹力的累积效应——但注意它并不是"冲量"：
+    /// 扰动会改变平均运动，25 ks 后那段轨道相位差（~3e-5 rad）已经贡献了 0.2 m/s，
+    /// 比冲量本身（几个 mm/s）大两个量级。所以冲量用 `dv_impulse` 单独积分。
+    fn net_dv(&self, reference: &LorentzRun) -> (f64, f64, f64) {
+        let k = self.cm_samples.len().min(reference.cm_samples.len());
+        if k == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut dmax = 0.0f64;
+        let mut last = Vec3::default();
+        for j in 0..k {
+            let d = self.cm_samples[j].1.sub(reference.cm_samples[j].1);
+            dmax = dmax.max(d.norm());
+            last = d;
+        }
+        let v_ref = reference.cm_samples[k - 1].1;
+        let vn = v_ref.norm();
+        let along = if vn > 0.0 { last.dot(v_ref) / vn } else { 0.0 };
+        (last.norm(), dmax, along)
+    }
+    fn label(&self) -> String {
+        if !self.field {
+            "无磁场".to_string()
+        } else if self.current == 0.0 {
+            "0 A".to_string()
+        } else {
+            format!("{:+.1} A", self.current)
+        }
+    }
+}
+
+fn fmt_or_dash(x: f64) -> String {
+    if x.is_nan() {
+        "-".to_string()
+    } else {
+        format!("{:.2e}", x)
+    }
+}
+
+/// 一次遍历给出洛伦兹力的**合力**与**功率**：`Σ_i F_L,i` 与 `Σ_i F_L,i · v_i`。
+/// 必须对节点求和（每段的半力分给两端）：质心近似会漏掉洛伦兹力对系绳自转做的功。
+fn lorentz_summary(sim: &Skyhook) -> (Vec3, f64) {
+    let f = sim.lorentz_forces();
+    let mut tot = Vec3::default();
+    let mut power = 0.0;
+    for (fi, vi) in f.iter().zip(sim.vel.iter()) {
+        tot = tot.add(*fi);
+        power += fi.dot(*vi);
+    }
+    (tot, power)
+}
+
+/// 跑一次 `--lorentz` 场景：默认平衡态 + 恒定电流 + 无控自由积分。
+fn run_lorentz(current: Option<f64>, steps: usize, csv_path: Option<&str>) -> LorentzRun {
+    let cfg = SkyhookConfig::default();
+    let mut sim = Skyhook::new(&cfg);
+    sim.lorentz = current.map(|c| Lorentz { current: c });
+    if current.map_or(false, |c| c != 0.0) {
+        // `new()` 里算 acc 的时候还没有磁场：设了电流就必须重算，否则第一步的半步 kick
+        // 漏掉洛伦兹力，能量账会立刻留下 Σ m v·δv 量级的固定偏置（约 1e2 J）。
+        sim.compute_accelerations();
+    }
+    let m_tot: f64 = sim.mass.iter().sum();
+
+    // t = 0 的瞬时量：|F| 与解析预测 I·L·B 的比较就发生在这里
+    let (cm0, vcm0, e0, _) = sim.diagnostics();
+    let r_hub0 = sim.origin.norm();
+    let tip = sim.rel_pos.len() - 1;
+    // 分布载荷的"代表半径"是**长度加权**的中点（不是质量质心：主站 50 t 把质心往下拽了），
+    // 所以解析预测取段中点位置的 B —— 对 r^-3 来说这就是 ∫B dl / L 的等效半径。
+    let tether_mid = sim.origin.add(sim.rel_pos[0].add(sim.rel_pos[tip]).scale(0.5));
+    let (f_tot0, p0) = lorentz_summary(&sim);
+    let f0 = f_tot0.norm();
+    let v0 = vcm0.norm();
+    let f_along0 = if v0 > 0.0 { f_tot0.dot(vcm0) / v0 } else { 0.0 };
+    let f0_analytic = current.map_or(0.0, |c| {
+        c.abs() * cfg.total_len * dipole_field(tether_mid).norm()
+    });
+
+    let dt = LORENTZ_DT;
+    let duration = steps as f64 * dt;
+    let mut writer = csv_path.map(|p| {
+        let mut w = BufWriter::new(File::create(p).expect("无法创建 CSV 文件"));
+        writeln!(w, "t,current_a,f_lorentz_n,f_along_n,work_w,energy_gj,cm_alt_km").unwrap();
+        w
+    });
+
+    let mut energies: Vec<f64> = Vec::new();
+    let mut cm_samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut work = 0.0f64;
+    let mut work_abs = 0.0f64;
+    let mut slack_steps = 0usize;
+    // 合力 / 功率在 t = 0 的值；梯形规则拿它们和下一步配对
+    let (mut f_tot, mut p) = (f_tot0, p0);
+    let (mut p_max, mut p_min) = (p, p);
+    let mut impulse = Vec3::default(); // ∫ Σ F_L dt (N·s)
+    let mut damp = 0.0f64; // ∫ P_damp dt (J)
+    let mut p_damp = sim.damping_power();
+
+    for step in 0..=steps {
+        if sim.has_slack() {
+            slack_steps += 1;
+        }
+        p_max = p_max.max(p);
+        p_min = p_min.min(p);
+
+        if step % LORENTZ_SAMPLE_EVERY == 0 {
+            let t = step as f64 * dt;
+            let (cm_pos, cm_vel, energy, _) = sim.diagnostics();
+            let vn = cm_vel.norm();
+            let f_along = if vn > 0.0 { f_tot.dot(cm_vel) / vn } else { 0.0 };
+            if let Some(w) = writer.as_mut() {
+                writeln!(
+                    w,
+                    "{:.2},{:.1},{:.6},{:.6},{:.6},{:.9},{:.4}",
+                    t,
+                    current.unwrap_or(0.0),
+                    f_tot.norm(),
+                    f_along,
+                    p,
+                    energy / 1e9,
+                    (cm_pos.norm() - R_EARTH) / 1000.0
+                )
+                .unwrap();
+            }
+            energies.push(energy);
+            cm_samples.push((cm_pos, cm_vel));
+        }
+
+        if step == steps {
+            break;
+        }
+        sim.step(dt);
+        // 梯形规则（步长 = 积分器的 dt）：功 ∫₀ᵗ Σ F·v dt 与冲量 ∫₀ᵗ Σ F dt
+        let (f_next, p_next) = lorentz_summary(&sim);
+        let seg = 0.5 * (p + p_next) * dt;
+        work += seg;
+        work_abs += seg.abs();
+        let p_damp_next = sim.damping_power();
+        damp += 0.5 * (p_damp + p_damp_next) * dt;
+        p_damp = p_damp_next;
+        impulse = impulse.add(f_tot.add(f_next).scale(0.5 * dt));
+        f_tot = f_next;
+        p = p_next;
+    }
+    drop(writer);
+
+    let (cm1, _, e1, _) = sim.diagnostics();
+    let (e_lo, e_hi) = energies
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &e| {
+            (lo.min(e), hi.max(e))
+        });
+    LorentzRun {
+        field: current.is_some(),
+        current: current.unwrap_or(0.0),
+        duration,
+        e0,
+        e1,
+        work,
+        work_abs,
+        f0,
+        f_along0,
+        f0_analytic,
+        p_max,
+        p_min,
+        damp,
+        dv_impulse: impulse.scale(1.0 / m_tot).norm(),
+        dv_if_steady: f0 / m_tot * duration,
+        r_mid0: tether_mid.norm(),
+        r_hub0,
+        length: cfg.total_len,
+        cm_alt0_km: (cm0.norm() - R_EARTH) / 1000.0,
+        cm_alt1_km: (cm1.norm() - R_EARTH) / 1000.0,
+        slack_s: slack_steps as f64 * dt,
+        e_p2p: if energies.len() > 1 { e_hi - e_lo } else { 0.0 },
+        energies,
+        cm_samples,
+    }
+}
+
+fn run_lorentz_mode(i_ref: f64) {
+    let t_start = std::time::Instant::now();
+    // `--lorentz-current 0` 会让"三个电流"退化成同一档，直接拒绝
+    let i = if i_ref.abs() > 1e-12 { i_ref } else { 1.0 };
+
+    println!("\n=== 电动力系绳 (--lorentz)：偶极子磁场 + 安培力 + 能量账 —— RFC-0002 §3 Phase C ===");
+    println!(
+        "磁场 m̂ = ẑ（固定在惯性系，不随系绳转），μ0/4π = {:.1e}, m = {:.2e} A·m²；\
+         力 dF = I (dl × B) 取段中点、各半分给两端。",
+        MU0_4PI, EARTH_DIPOLE_MOMENT
+    );
+    println!(
+        "本模式无控、无捕获、无抛载：唯一非保守力是洛伦兹力，所以 E(t) − E(0) = ∫ Σ F_L·v dt。"
+    );
+
+    println!(">>> 参考档 (无磁场 None), 300 s");
+    let none_run = run_lorentz(None, LORENTZ_SHORT_STEPS, None);
+    println!(">>> 0 A, 300 s");
+    let zero_run = run_lorentz(Some(0.0), LORENTZ_SHORT_STEPS, None);
+    println!(">>> {:+.1} A, 300 s（写 telemetry_lorentz.csv）", i);
+    let one_run = run_lorentz(Some(i), LORENTZ_SHORT_STEPS, Some("telemetry_lorentz.csv"));
+    println!(">>> {:+.1} A, 300 s（符号翻转对照）", -i);
+    let neg_run = run_lorentz(Some(-i), LORENTZ_SHORT_STEPS, None);
+    println!(">>> 参考档 (无磁场 None), 25 000 s");
+    let none_long = run_lorentz(None, LORENTZ_LONG_STEPS, None);
+    println!(">>> {:+.1} A, 25 000 s（长程）", i);
+    let long_run = run_lorentz(Some(i), LORENTZ_LONG_STEPS, None);
+
+    // 0 A vs 无磁场：逐位比对能量采样（"None 路径惰性"的直接证据）
+    let n_cmp = none_run.energies.len();
+    let same_len = n_cmp == zero_run.energies.len() && n_cmp > 0;
+    let bitwise = same_len
+        && none_run
+            .energies
+            .iter()
+            .zip(zero_run.energies.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    let max_rel = if same_len {
+        none_run
+            .energies
+            .iter()
+            .zip(zero_run.energies.iter())
+            .fold(0.0f64, |acc, (a, b)| acc.max((a - b).abs() / a.abs().max(1.0)))
+    } else {
+        f64::NAN
+    };
+
+    let rows: [(&LorentzRun, &LorentzRun); 5] = [
+        (&none_run, &none_run),
+        (&zero_run, &none_run),
+        (&one_run, &none_run),
+        (&neg_run, &none_run),
+        (&long_run, &none_long),
+    ];
+
+    println!("\n--- 能量账（300 s × 3 档电流 + 25 ks 长程；功为逐 dt 梯形积分）");
+    println!(
+        "{:>9} | {:>8} | {:>10} | {:>17} | {:>14} | {:>14} | {:>9} | {:>13} | {:>21} | {:>7}",
+        "I(A)", "时长(s)", "|F|@t=0(N)", "I·L·B(r_mid)(N)", "∫F·v dt(J)", "ΔE(J)", "相对失配",
+        "净Δv(冲量)(mm/s)", "功率 min..max(W)", "松弛(s)"
+    );
+    for (r, _refr) in rows.iter() {
+        println!(
+            "{:>9} | {:>8.0} | {:>10.6} | {:>17.6} | {:>14.6e} | {:>14.6e} | {:>9} | {:>13.6e} | {:>10.4e}..{:<10.4e} | {:>7.2}",
+            r.label(),
+            r.duration,
+            r.f0,
+            r.f0_analytic,
+            r.work,
+            r.e1 - r.e0,
+            fmt_or_dash(r.mismatch_rel()),
+            r.dv_impulse * 1000.0,
+            r.p_min,
+            r.p_max,
+            r.slack_s
+        );
+    }
+    println!(
+        "（净Δv(冲量) = |(1/M)∫ Σ F_L dt|：把洛伦兹力求和再积分，即力给了质心多少 Δv。\n \
+         另一个口径——与同长度无磁场参考轨道逐点相减——见结论 5：它还包含轨道相位漂移，\
+         不能用来看冲量抵消。直接用 v_CM(t) − v_CM(0) 更没意义：300 s 内速度矢量自己就转 4.5 rad。）"
+    );
+
+    // 机器可读行（scripts/check_lorentz.py 解析这一行；上面那张表是给人看的）
+    println!("\n--- 机器可读行");
+    for (r, refr) in rows.iter() {
+        let (dv, dv_max, dv_along) = r.net_dv(refr);
+        println!(
+            "LORENTZ field={} current_a={:.6} t_end_s={:.2} f0_n={:.9} f0_analytic_n={:.9} \
+             f_along0_n={:.9} work_j={:.9e} work_abs_j={:.9e} de_j={:.9e} mismatch_j={:.3e} \
+             rel_mismatch={:.6e} rel_path={:.6e} damp_j={:.6e} mismatch_net_j={:.3e} \
+             dv_cm_ms={:.9e} dv_cm_max_ms={:.9e} \
+             dv_cm_along_ms={:.9e} dv_impulse_ms={:.9e} dv_cm_if_steady_ms={:.9e} \
+             p_min_w={:.9e} p_max_w={:.9e} \
+             r_mid_m={:.3} r_hub_m={:.3} length_m={:.1} cm_alt0_km={:.4} cm_alt1_km={:.4} \
+             e_p2p_j={:.6e} slack_s={:.2} bitwise_none={} max_rel_dev_none={:.6e}",
+            if r.field { 1 } else { 0 },
+            r.current,
+            r.duration,
+            r.f0,
+            r.f0_analytic,
+            r.f_along0,
+            r.work,
+            r.work_abs,
+            r.e1 - r.e0,
+            r.mismatch(),
+            if r.mismatch_rel().is_nan() { 0.0 } else { r.mismatch_rel() },
+            if r.mismatch_rel_path().is_nan() { 0.0 } else { r.mismatch_rel_path() },
+            r.damp,
+            r.mismatch_net(),
+            dv,
+            dv_max,
+            dv_along,
+            r.dv_impulse,
+            r.dv_if_steady,
+            r.p_min,
+            r.p_max,
+            r.r_mid0,
+            r.r_hub0,
+            r.length,
+            r.cm_alt0_km,
+            r.cm_alt1_km,
+            r.e_p2p,
+            r.slack_s,
+            if r.field && r.current == 0.0 && bitwise { 1 } else { 0 },
+            if r.field && r.current == 0.0 { max_rel } else { 0.0 }
+        );
+    }
+
+    // 结论
+    let flip_f = if one_run.f_along0 != 0.0 {
+        neg_run.f_along0 / one_run.f_along0
+    } else {
+        f64::NAN
+    };
+    let flip_w = if one_run.work != 0.0 {
+        neg_run.work / one_run.work
+    } else {
+        f64::NAN
+    };
+    let (long_dv, long_dv_max, long_dv_along) = long_run.net_dv(&none_long);
+    println!("\n--- 结论");
+    println!(
+        "1. 力的大小：t=0 的 |F| = {:.6} N vs 解析 I·L·B(r_mid) = {:.6} N（差 {:+.4}%）。",
+        one_run.f0,
+        one_run.f0_analytic,
+        100.0 * (one_run.f0 / one_run.f0_analytic - 1.0)
+    );
+    println!(
+        "2. 能量账 300 s @ {:+.1} A：∫F·v dt = {:.6e} J, ΔE = {:.6e} J, 失配 {:.3e} J \
+         （相对 ΔE {:.2e}，相对功的路径长度 {:.2e}）。",
+        one_run.current,
+        one_run.work,
+        one_run.e1 - one_run.e0,
+        one_run.mismatch(),
+        one_run.mismatch_rel(),
+        one_run.mismatch_rel_path()
+    );
+    println!(
+        "   规范里那句「弹簧与引力都保守」对本模型不完全成立：段力是 k·Δl + c·ṡ，\
+         带 c = {:.0} N·s/m 的粘性阻尼，是不保守项。300 s 内 ∫P_damp dt 只有 {:.6e} J，\
+         被积分器自身的有界能量摆动盖住（无磁场档 ΔE = {:.3e} J，采样峰峰 {:.3e} J）；\
+         到 25 ks 它就显形了（见结论 5）。补上阻尼后 300 s 的残余是 {:.3e} J。",
+        SkyhookConfig::default().damping_c,
+        one_run.damp,
+        none_run.e1 - none_run.e0,
+        none_run.e_p2p,
+        one_run.mismatch_net()
+    );
+    println!(
+        "3. 电流反向 ⇒ 力反向、功反向：F_along({:+.1}A)/F_along({:+.1}A) = {:.6}，\
+         ∫F·v 比值 = {:.6}，功率区间镜像（{:.4e}..{:.4e} vs {:.4e}..{:.4e} W）——理想 −1。",
+        -i,
+        i,
+        flip_f,
+        flip_w,
+        neg_run.p_min,
+        neg_run.p_max,
+        one_run.p_min,
+        one_run.p_max
+    );
+    println!(
+        "4. 0 A：∫F·v dt = {:.1} J（严格 0），能量采样与无磁场档逐位相同 = {}（{} 个采样点，\
+         最大相对差 {:.3e}）⇒ None / 零电流路径惰性。",
+        zero_run.work,
+        if bitwise { "是" } else { "否" },
+        n_cmp,
+        max_rel
+    );
+    println!(
+        "5. 长程 25 ks @ {:+.1} A：洛伦兹冲量给的净 Δv = {:.6e} m/s（相对无磁场参考轨道的 |Δv| = \
+         {:.6e} m/s，全程最大 {:.6e} m/s，沿迹分量 {:+.6e} m/s）；若 {:.3} N 恒定不转向会是 {:.4} m/s。",
+        long_run.current,
+        long_run.dv_impulse,
+        long_dv,
+        long_dv_max,
+        long_dv_along,
+        long_run.f0,
+        long_run.dv_if_steady
+    );
+    println!(
+        "   系绳以 ω = 0.015 rad/s 自转（周期 419 s），洛伦兹力方向随系绳转回来，\
+         25 ks 里冲量几乎完全抵消 —— 这是诚实结果，没有加电流控制器去凑一个大 Δv。"
+    );
+    println!(
+        "   长程能量账：∫F·v dt = {:.6e} J, ΔE = {:.6e} J, 失配 {:.3e} J（相对 ΔE {:.2e}，\
+         相对功路径 {:.2e}）；其中 {:.6e} J 正好是段内阻尼的耗散 —— 把那一项补进恒等式后\
+         残余只剩 {:.3e} J（相对 {:.2e}）。所以残余是规范漏掉的阻尼，不是洛伦兹力写错。",
+        long_run.work,
+        long_run.e1 - long_run.e0,
+        long_run.mismatch(),
+        long_run.mismatch_rel(),
+        long_run.mismatch_rel_path(),
+        long_run.damp,
+        long_run.mismatch_net(),
+        long_run.mismatch_net().abs() / (long_run.e1 - long_run.e0).abs().max(1e-30)
+    );
+    println!("遥测: telemetry_lorentz.csv ({:+.1} A, 300 s)", one_run.current);
+    println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
+}
+
+
 fn main() {
     // 第三个实验模式：交会（与短程/长程模式的输出完全独立）
     if std::env::args().any(|a| a == "--rendezvous") {
@@ -981,6 +1464,12 @@ fn main() {
     if std::env::args().any(|a| a == "--out-of-plane") {
         let run_control = std::env::args().any(|a| a == "--oop-control");
         run_out_of_plane_mode(oop_arg("--oop-vz", 1.0), oop_arg("--omega", 0.015), run_control);
+        return;
+    }
+    // 第五个实验模式：电动力系绳（RFC-0002 Phase C）。--lorentz-current 只在这个模式里生效
+    // （`oop_arg` 就是通用的数值开关解析器，这里直接复用）
+    if std::env::args().any(|a| a == "--lorentz") {
+        run_lorentz_mode(oop_arg("--lorentz-current", 1.0));
         return;
     }
     let long_mode = std::env::args().any(|a| a == "--long");

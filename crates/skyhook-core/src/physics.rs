@@ -51,6 +51,45 @@ impl Vec3 {
     }
 }
 
+// ============================================================================================
+// RFC-0002 §3 Phase C：地磁偶极子 + 电动力系绳
+// --------------------------------------------------------------------------------------------
+// 磁场是**理想偶极子**，`m̂` 在积分（惯性）坐标系里写死 —— 它属于磁场，不随着系绳转。
+// （把 m̂ 焊在系绳上等于让磁场跟着系绳转，力的大小不变但方向被偷偷改写，能量账会崩。）
+// ============================================================================================
+
+/// μ0/4π (T·m/A)
+pub const MU0_4PI: f64 = 1.0e-7;
+/// 地球偶极矩 (A·m²)
+pub const EARTH_DIPOLE_MOMENT: f64 = 7.79e22;
+/// 偶极轴单位矢量 `m̂`（固定在惯性系，默认 = ẑ：赤道面轨道里 B 沿 −ẑ）
+pub const DIPOLE_AXIS: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+/// 理想偶极子磁场 `B(r) = (μ0 m / 4π r³) [3 (m̂·r̂) r̂ − m̂]`，`r` 是**惯性系**中的地心位置。
+///
+/// 赤道面（`m̂·r̂ = 0`）上退化为 `B = −(μ0 m/4π r³) ẑ`：r = 6.9e6 m 时 |B| ≈ 2.37e-5 T。
+pub fn dipole_field(r: Vec3) -> Vec3 {
+    let rn = r.norm();
+    if !(rn >= 1.0) {
+        // 地心处偶极子场发散（模型本身在那里就不成立）；退化点返回 0，避免 NaN 传播
+        return Vec3::default();
+    }
+    let rhat = r.scale(1.0 / rn);
+    rhat.scale(3.0 * DIPOLE_AXIS.dot(rhat))
+        .sub(DIPOLE_AXIS)
+        .scale(MU0_4PI * EARTH_DIPOLE_MOMENT / (rn * rn * rn))
+}
+
+/// 电动力（洛伦兹）载荷：通电系绳在磁场里受到的安培力。
+///
+/// `current = 0.0` 与"没有这个力"逐位等价：`compute_accelerations` 里整段跳过，
+/// 不会给加速度加任何零项（`None` 路径因此逐位不变，见 Phase A 的 5 条不变量）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lorentz {
+    /// 沿系绳方向（hub -> tip 为正）的电流 (A)，可正可负
+    pub current: f64,
+}
+
 pub struct SkyhookConfig {
     pub n_segments: usize,
     pub total_len: f64,
@@ -93,6 +132,7 @@ pub struct Skyhook {
     pub t_nominal: f64,       // 平衡态标称主站张力 (N) - 松弛判据与控制参考
     pub hub_thrust: Vec3,     // 主站外推力 (N) - 慢环控制量
     pub tip_thrust: Vec3,     // 末端微调推力 (N) - 快环控制量
+    pub lorentz: Option<Lorentz>, // 电动力载荷（RFC-0002 §3 Phase C）；None = 无磁场、无电流
 }
 
 impl Skyhook {
@@ -183,6 +223,7 @@ impl Skyhook {
             t_nominal,
             hub_thrust: Vec3::default(),
             tip_thrust: Vec3::default(),
+            lorentz: None, // 默认没有电动力：既有场景的加速度序列逐位不变
         };
         sim.compute_accelerations();
         sim
@@ -230,6 +271,72 @@ impl Skyhook {
         // 3. 外部控制推力
         self.acc[0] = self.acc[0].add(self.hub_thrust.scale(1.0 / self.mass[0]));
         self.acc[n - 1] = self.acc[n - 1].add(self.tip_thrust.scale(1.0 / self.mass[n - 1]));
+
+        // 4. 电动力（RFC-0002 §3 Phase C）：逐段 `dF = I (dl × B)`，B 在该段**中点**取值，
+        //    力**各半分给两端** —— 这样总力与总力矩都等于沿系绳的分布载荷。
+        //    段序 i = 0..n-2，每段只累加一次（不存在重复计力）。
+        //    `None` 或 `current == 0.0` 时整段跳过：别的项一个浮点运算都不碰。
+        if let Some(l) = self.lorentz {
+            if l.current != 0.0 && n >= 2 {
+                for i in 0..(n - 1) {
+                    let dl = self.rel_pos[i + 1].sub(self.rel_pos[i]);
+                    let mid = self
+                        .origin
+                        .add(self.rel_pos[i].add(self.rel_pos[i + 1]).scale(0.5));
+                    // 半段的力：0.5 · I · (dl × B)
+                    let df = dl.cross(dipole_field(mid)).scale(0.5 * l.current);
+                    self.acc[i] = self.acc[i].add(df.scale(1.0 / self.mass[i]));
+                    self.acc[i + 1] = self.acc[i + 1].add(df.scale(1.0 / self.mass[i + 1]));
+                }
+            }
+        }
+    }
+
+    /// 内部阻尼耗散的功率 (W)：`Σ c·(Δv·d̂)²`，只统计拉紧（未被 `max(0)` 钳掉）的段。
+    ///
+    /// `diagnostics()` 的总机械能里**没有**这一项：它是本模型唯一非保守的内力项。
+    /// 因此严格说能量账是 `E(t) − E(0) = ∫ΣF_L·v dt − ∫P_damp dt`（c = 200 N·s/m，
+    /// 量级只有洛伦兹功的 1e-5，但确实存在）。
+    pub fn damping_power(&self) -> f64 {
+        let n = self.rel_pos.len();
+        let mut p = 0.0;
+        for i in 0..(n - 1) {
+            let delta_p = self.rel_pos[i + 1].sub(self.rel_pos[i]);
+            let dist = delta_p.norm();
+            let l0 = self.rest_len[i];
+            if dist > l0 && dist > 1e-9 {
+                let dir = delta_p.scale(1.0 / dist);
+                let rel_vel = self.vel[i + 1].sub(self.vel[i]).dot(dir);
+                // 与 compute_accelerations 的 (k·Δl + c·ṡ).max(0) 一致：钳到 0 的段没有力，也不耗散
+                if self.k * (dist - l0) + self.c * rel_vel > 0.0 {
+                    p += self.c * rel_vel * rel_vel;
+                }
+            }
+        }
+        p
+    }
+
+    /// 逐节点的洛伦兹力 (N)：`dF = I (dl × B)` 在段中点求值，各半分给两端。
+    ///
+    /// 能量账必须用**这个**（对节点求和），不能用质心近似：力对系绳自转做的功是真实功。
+    /// `None` / 零电流时全零。
+    pub fn lorentz_forces(&self) -> Vec<Vec3> {
+        let n = self.rel_pos.len();
+        let mut f = vec![Vec3::default(); n];
+        let l = match self.lorentz {
+            Some(l) if l.current != 0.0 && n >= 2 => l,
+            _ => return f,
+        };
+        for i in 0..(n - 1) {
+            let dl = self.rel_pos[i + 1].sub(self.rel_pos[i]);
+            let mid = self
+                .origin
+                .add(self.rel_pos[i].add(self.rel_pos[i + 1]).scale(0.5));
+            let df = dl.cross(dipole_field(mid)).scale(0.5 * l.current);
+            f[i] = f[i].add(df);
+            f[i + 1] = f[i + 1].add(df);
+        }
+        f
     }
 
     /// Velocity Verlet 辛积分 + 浮动原点重定位
