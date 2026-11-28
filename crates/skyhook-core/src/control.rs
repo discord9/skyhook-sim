@@ -7,7 +7,7 @@
 //!   `l0_ref`；仍有冲击波/绞盘来回抽动时保持静默。
 //! - 大脑层 (Brain, 0.01 Hz): 半长轴 + 偏心率耦合的切向电推，把轨道拉回目标高度并圆化
 
-use crate::physics::{Skyhook, Vec2, MU, R_EARTH};
+use crate::physics::{Skyhook, Vec3, MU, R_EARTH};
 
 #[derive(Clone)]
 pub struct HierarchicalController {
@@ -117,7 +117,7 @@ impl HierarchicalController {
     /// k_e 在近/远地点附近主导，k_a 只负责长期修正平均半长轴。
     pub fn update_brain(&self, sim: &mut Skyhook) {
         if !self.enable_brain {
-            sim.hub_thrust = Vec2::default();
+            sim.hub_thrust = Vec3::default();
             return;
         }
         let (cm_pos, cm_vel, _, _) = sim.diagnostics();
@@ -125,7 +125,8 @@ impl HierarchicalController {
         let v2 = cm_vel.dot(cm_vel);
         // 活力公式给半长轴
         let a = 1.0 / (2.0 / r - v2 / MU);
-        // 2D 偏心率向量（指向近地点）：e = (1/mu) * [ (v^2 - mu/r) r - (r.v) v ]
+        // 偏心率矢量（指向近地点，Phase A 起升为 Vec3，平面场景 z = 0）：
+        // e = (1/mu) * [ (v^2 - mu/r) r - (r.v) v ]
         let e_vec = cm_pos
             .scale(v2 - MU / r)
             .sub(cm_vel.scale(cm_pos.dot(cm_vel)))

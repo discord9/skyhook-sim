@@ -4,7 +4,7 @@
 //! `run_rendezvous_mode()` 里，方便以后整块搬进 `skyhook-core`。
 
 use crate::control::PhaseController;
-use crate::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use crate::physics::{Skyhook, SkyhookConfig, Vec3, MU, R_EARTH};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -93,13 +93,13 @@ pub const RDV_SWEEP_DEG: [f64; 9] = [-30.0, -20.0, -15.0, 15.0, 18.0, 20.0, 22.0
 /// 可以逐位复现交会状态；只要步数差一步，末端位置就差 omega*80km*0.01 = 12 m 量级，
 /// 实测踩过一次 64 m 的坑。
 pub struct Payload {
-    pub pos: Vec2,
-    pub vel: Vec2,
+    pub pos: Vec3,
+    pub vel: Vec3,
 }
 
 impl Payload {
-    fn kdk(pos: &mut Vec2, vel: &mut Vec2, dt: f64) {
-        let accel = |p: Vec2| p.scale(-MU / (p.norm() * p.norm() * p.norm()));
+    fn kdk(pos: &mut Vec3, vel: &mut Vec3, dt: f64) {
+        let accel = |p: Vec3| p.scale(-MU / (p.norm() * p.norm() * p.norm()));
         let a0 = accel(*pos);
         *vel = vel.add(a0.scale(0.5 * dt));
         *pos = pos.add(vel.scale(dt));
@@ -117,8 +117,8 @@ pub struct RendezvousPlan {
     pub t_c: f64,           // 交会时刻
     pub theta_c: f64,       // 交会时刻末端方向（惯性系，去卷绕后的连续角）
     pub omega: f64,         // 标称旋转角速度 (rad/s)，由预扫描平均得到
-    pub tip_pos: Vec2,      // 交会点位置
-    pub tip_vel: Vec2,      // 交会点速度（= 末端速度）
+    pub tip_pos: Vec3,      // 交会点位置（Phase A 起为 Vec3，平面场景 z = 0）
+    pub tip_vel: Vec3,      // 交会点速度（= 末端速度）
     pub launch: Payload,    // 起跳状态（倒推来的）
     pub launch_steps: usize,// 起跳到交会的整数步数
 }
@@ -127,8 +127,8 @@ pub struct RendezvousPlan {
 /// 现实里这就是"以为的状态"与"真实状态"之差；瞄准点仍按名义预测给。
 #[derive(Clone, Copy, Default)]
 pub struct NavError {
-    pub dx: Vec2,
-    pub dv: Vec2,
+    pub dx: Vec3,
+    pub dv: Vec3,
 }
 
 /// 归一到 (-pi, pi]
@@ -157,7 +157,8 @@ pub fn rotate_about_cm(sim: &mut Skyhook, angle: f64) {
     let n = sim.rel_pos.len();
     let (cm_pos, cm_vel, _, _) = sim.diagnostics();
     let (c, s) = (angle.cos(), angle.sin());
-    let rot = |v: Vec2| Vec2::new(c * v.x - s * v.y, s * v.x + c * v.y);
+    // 绕 z 轴旋转（Phase A 仍只做平面刚性旋转，z 原样保留）
+    let rot = |v: Vec3| Vec3::new(c * v.x - s * v.y, s * v.x + c * v.y, v.z);
 
     let mut abs_pos = Vec::with_capacity(n);
     for i in 0..n {
@@ -193,7 +194,7 @@ pub fn rendezvous_plan() -> RendezvousPlan {
     let mut best_align = f64::INFINITY;
     let mut step_c = lo;
     let mut theta_c = 0.0;
-    let (mut tip_pos, mut tip_vel) = (Vec2::default(), Vec2::default());
+    let (mut tip_pos, mut tip_vel) = (Vec3::default(), Vec3::default());
 
     let mut step = 0usize;
     loop {
@@ -267,8 +268,8 @@ pub struct RendezvousOutcome {
     /// 捕获余量 (m)：reach - (miss + dv*T_close)，>= 0 即判定捕获
     pub margin: f64,
     /// t_c 时刻端点的实际位置/速度（干跑用它当注入瞄准点）
-    pub tip_at_tc: Vec2,
-    pub vel_at_tc: Vec2,
+    pub tip_at_tc: Vec3,
+    pub vel_at_tc: Vec3,
 }
 
 /// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 `offset_deg` 落后）。
@@ -281,7 +282,7 @@ pub fn run_rendezvous(
     csv: Option<&str>,
     offset_deg: f64,
     plan_a: f64,
-    aim: Option<Vec2>,
+    aim: Option<Vec3>,
     nav: Option<NavError>,
 ) -> RendezvousOutcome {
     let verbose = csv.is_some();
@@ -368,8 +369,8 @@ pub fn run_rendezvous(
         slack_s: 0.0,
         guide_dv: 0.0,
         margin: f64::NAN,
-        tip_at_tc: Vec2::default(),
-        vel_at_tc: Vec2::default(),
+        tip_at_tc: Vec3::default(),
+        vel_at_tc: Vec3::default(),
     };
     let mut slack_steps = 0usize;
     let mut guide_dv = 0.0f64;
@@ -385,7 +386,7 @@ pub fn run_rendezvous(
             // 末段相对速度已到 800 m/s 量级，只有注入时刻的修正有意义（见 HANDOVER）。
             if let Some(aim) = aim {
                 let t_go = plan.t_c - t;
-                let arrive = |v0: Vec2| -> Vec2 {
+                let arrive = |v0: Vec3| -> Vec3 {
                     let mut pp = p.pos;
                     let mut pv = v0;
                     for _ in 0..plan.launch_steps {
@@ -399,15 +400,16 @@ pub fn run_rendezvous(
                     if err.norm() < 0.05 {
                         break;
                     }
-                    let ex = arrive(p.vel.add(Vec2::new(1.0, 0.0))).sub(got);
-                    let ey = arrive(p.vel.add(Vec2::new(0.0, 1.0))).sub(got);
+                    // 注入求解仍是平面 2×2 雅可比（3D 解留给 RFC-0002 Phase E）
+                    let ex = arrive(p.vel.add(Vec3::xy(1.0, 0.0))).sub(got);
+                    let ey = arrive(p.vel.add(Vec3::xy(0.0, 1.0))).sub(got);
                     let det = ex.x * ey.y - ex.y * ey.x;
                     if det.abs() < 1e-9 {
                         break;
                     }
                     let dx = (err.x * ey.y - err.y * ey.x) / det;
                     let dy = (ex.x * err.y - ex.y * err.x) / det;
-                    let mut step = Vec2::new(dx, dy);
+                    let mut step = Vec3::xy(dx, dy);
                     let room = RDV_GUIDE_BUDGET - guide_dv;
                     if step.norm() > room {
                         step = step.scale(room / step.norm().max(1e-12));
@@ -446,7 +448,7 @@ pub fn run_rendezvous(
                 let dv = v_tip.sub(p.vel).norm();
                 // 分解脱靶：沿迹向 u = v_tip/|v_tip| 与径向 perp(u)，两者平方和 = miss^2
                 let u = v_tip.scale(1.0 / v_tip.norm());
-                let perp = Vec2::new(-u.y, u.x);
+                let perp = Vec3::xy(-u.y, u.x);
                 outcome.miss = miss;
                 outcome.tip_at_tc = r_tip;
                 outcome.vel_at_tc = v_tip;

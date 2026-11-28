@@ -1,5 +1,5 @@
 use skyhook_core::control::HierarchicalController;
-use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec3, MU, R_EARTH};
 use skyhook_core::rendezvous::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -46,8 +46,9 @@ fn run_experiment(
     let mut release_t: Option<f64> = None;
     let mut release_step = 0usize;
     let (mut hub_min_after_release, mut hub_max_after_release) = (f64::INFINITY, 0.0f64);
-    // 2D 偏心率模 |e|：矢量 e = (1/mu)[(v^2 - mu/r) r - (r.v) v]，只取模长作轨道形状观测
-    let ecc_abs = |r: Vec2, v: Vec2| {
+    // 偏心率矢量模 |e|（Phase A 起 e 是 Vec3，平面场景 z = 0）：
+    // e = (1/mu)[(v^2 - mu/r) r - (r.v) v]，只取模长作轨道形状观测
+    let ecc_abs = |r: Vec3, v: Vec3| {
         r.scale(v.dot(v) - MU / r.norm())
             .sub(v.scale(r.dot(v)))
             .scale(1.0 / MU)
@@ -71,7 +72,7 @@ fn run_experiment(
 
         // 设计相位（系绳指向地球）触发末端捕获载荷冲击
         if step == capture_step {
-            sim.capture_payload(2_000.0, Vec2::new(-40.0, 30.0));
+            sim.capture_payload(2_000.0, Vec3::xy(-40.0, 30.0));
             println!(
                 ">>> t = {:.1}s: 触发 2t 载荷捕获冲击 (dv_err = 50 m/s) <<<",
                 t
@@ -403,8 +404,8 @@ fn run_rendezvous_mode() {
             let a = k as f64 * std::f64::consts::TAU / 8.0;
             let (c, s2) = (a.cos(), a.sin());
             let nav = skyhook_core::rendezvous::NavError {
-                dx: Vec2::new(sp * c, sp * s2),
-                dv: Vec2::new(sv * 1e-3 * c, sv * 1e-3 * s2),
+                dx: Vec3::xy(sp * c, sp * s2),
+                dv: Vec3::xy(sv * 1e-3 * c, sv * 1e-3 * s2),
             };
             let o = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, Some(aim0), Some(nav));
             worst = worst.max(o.miss);

@@ -1,5 +1,7 @@
-//! 2D 轨道平面内集中质量珠簧模型 (Lumped-Mass Bead-Spring Model)
-//! 特性：
+//! 三维矢量表示下的集中质量珠簧模型 (Lumped-Mass Bead-Spring Model)
+//!
+//! Phase A（RFC-0002 §3）只做 `Vec2 -> Vec3` 的类型迁移：物理仍是平面问题，z 恒为
+//! +0.0，没有任何面外力/面外耦合。特性：
 //! - 浮动原点 (Floating Origin) 避免 f64 大数吃小数
 //! - Velocity Verlet 辛积分，保证长期轨道能量与角动量守恒
 //! - 单边张力约束 (T >= 0)，真实复现松弛 (Slack) 与鞭抽冲击 (Snap Load)
@@ -7,30 +9,42 @@
 pub const MU: f64 = 3.986004418e14; // 地球引力常数 (m^3/s^2)
 pub const R_EARTH: f64 = 6.371e6;   // 地球半径 (m)
 
+/// 三维矢量：平面场景里 z 恒为 +0.0（`Vec3::xy` 构造），因此 x/y 走的是与 2D 版
+/// 逐位相同的浮点运算序列。
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Vec2 {
+pub struct Vec3 {
     pub x: f64,
     pub y: f64,
+    pub z: f64,
 }
 
-impl Vec2 {
-    pub const fn new(x: f64, y: f64) -> Self {
-        Self { x, y }
+impl Vec3 {
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+    /// 平面（轨道面内）矢量的便捷构造：z = 0.0
+    pub const fn xy(x: f64, y: f64) -> Self {
+        Self { x, y, z: 0.0 }
     }
     pub fn add(self, o: Self) -> Self {
-        Self::new(self.x + o.x, self.y + o.y)
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
     }
     pub fn sub(self, o: Self) -> Self {
-        Self::new(self.x - o.x, self.y - o.y)
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
     pub fn scale(self, s: f64) -> Self {
-        Self::new(self.x * s, self.y * s)
+        Self::new(self.x * s, self.y * s, self.z * s)
     }
     pub fn dot(self, o: Self) -> f64 {
-        self.x * o.x + self.y * o.y
+        self.x * o.x + self.y * o.y + self.z * o.z
     }
-    pub fn cross(self, o: Self) -> f64 {
-        self.x * o.y - self.y * o.x
+    /// 矢量叉积（RFC-0002 Phase A：平面标量 -> 3D 矢量）
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
     }
     pub fn norm(self) -> f64 {
         self.dot(self).sqrt()
@@ -67,18 +81,18 @@ impl Default for SkyhookConfig {
 
 #[derive(Clone)]
 pub struct Skyhook {
-    pub origin: Vec2,         // 浮动原点（节点0的地心惯性坐标）
-    pub rel_pos: Vec<Vec2>,   // 各节点相对原点的局部坐标 (m)
-    pub vel: Vec<Vec2>,       // 各节点惯性系速度 (m/s)
-    pub acc: Vec<Vec2>,       // 各节点惯性系加速度 (m/s^2)
+    pub origin: Vec3,         // 浮动原点（节点0的地心惯性坐标）
+    pub rel_pos: Vec<Vec3>,   // 各节点相对原点的局部坐标 (m)
+    pub vel: Vec<Vec3>,       // 各节点惯性系速度 (m/s)
+    pub acc: Vec<Vec3>,       // 各节点惯性系加速度 (m/s^2)
     pub mass: Vec<f64>,       // 各节点质量 (kg)
     pub rest_len: Vec<f64>,   // 各段原长 (m)
     pub k: f64,               // 轴向刚度
     pub c: f64,               // 内阻尼
     pub tensions: Vec<f64>,   // 当前各段张力 (N)
     pub t_nominal: f64,       // 平衡态标称主站张力 (N) - 松弛判据与控制参考
-    pub hub_thrust: Vec2,     // 主站外推力 (N) - 慢环控制量
-    pub tip_thrust: Vec2,     // 末端微调推力 (N) - 快环控制量
+    pub hub_thrust: Vec3,     // 主站外推力 (N) - 慢环控制量
+    pub tip_thrust: Vec3,     // 末端微调推力 (N) - 快环控制量
 }
 
 impl Skyhook {
@@ -120,7 +134,7 @@ impl Skyhook {
         let v_cm = (MU / r_cm).sqrt();
         let g_cm = MU / (r_cm * r_cm);
 
-        let origin = Vec2::new(r_hub, 0.0);
+        let origin = Vec3::xy(r_hub, 0.0);
         let mut rel_pos = Vec::with_capacity(n);
         let mut vel = Vec::with_capacity(n);
         let mut tension_profile = Vec::with_capacity(cfg.n_segments);
@@ -129,9 +143,9 @@ impl Skyhook {
         let mut t_prev = 0.0;
         for i in 0..n {
             let s = i as f64 * seg_len; // 沿系绳到主站的距离
-            rel_pos.push(Vec2::new(s, 0.0));
+            rel_pos.push(Vec3::xy(s, 0.0));
             // 绕质心的刚体转动 + 质心的圆轨道速度
-            vel.push(Vec2::new(0.0, v_cm + cfg.omega * (s - a)));
+            vel.push(Vec3::xy(0.0, v_cm + cfg.omega * (s - a)));
 
             let r_i = r_hub + s;
             let g_i = MU / (r_i * r_i);
@@ -160,15 +174,15 @@ impl Skyhook {
             origin,
             rel_pos,
             vel,
-            acc: vec![Vec2::default(); n],
+            acc: vec![Vec3::default(); n],
             mass,
             rest_len,
             k: cfg.stiffness_k,
             c: cfg.damping_c,
             tensions: vec![0.0; cfg.n_segments],
             t_nominal,
-            hub_thrust: Vec2::default(),
-            tip_thrust: Vec2::default(),
+            hub_thrust: Vec3::default(),
+            tip_thrust: Vec3::default(),
         };
         sim.compute_accelerations();
         sim
@@ -177,7 +191,7 @@ impl Skyhook {
     pub fn compute_accelerations(&mut self) {
         let n = self.rel_pos.len();
         for a in &mut self.acc {
-            *a = Vec2::default();
+            *a = Vec3::default();
         }
 
         // 1. 地球中心引力（自动包含重力梯度力矩）
@@ -243,7 +257,7 @@ impl Skyhook {
     }
 
     /// 模拟末端捕获载荷瞬间的质量和动量冲击
-    pub fn capture_payload(&mut self, payload_mass: f64, dv_error: Vec2) {
+    pub fn capture_payload(&mut self, payload_mass: f64, dv_error: Vec3) {
         let tip = self.mass.len() - 1;
         let old_m = self.mass[tip];
         let new_m = old_m + payload_mass;
@@ -270,14 +284,17 @@ impl Skyhook {
         self.mass[tip] = (self.mass[tip] - payload_mass).max(1.0);
     }
 
-    /// 计算系统质心位置、速度、总机械能与总角动量（用于守恒校验与慢环观测）
-    pub fn diagnostics(&self) -> (Vec2, Vec2, f64, f64) {
+    /// 计算系统质心位置、速度、总机械能与总角动量（用于守恒校验与慢环观测）。
+    ///
+    /// 第 4 个返回值是**角动量矢量** `Σ m r × v`（RFC-0002 Phase A：平面标量 -> 矢量）；
+    /// 平面场景下它就是 `(0, 0, h)`，取 `.z` 即旧版的标量角动量。
+    pub fn diagnostics(&self) -> (Vec3, Vec3, f64, Vec3) {
         let n = self.rel_pos.len();
         let mut total_m = 0.0;
-        let mut cm_pos = Vec2::default();
-        let mut cm_vel = Vec2::default();
+        let mut cm_pos = Vec3::default();
+        let mut cm_vel = Vec3::default();
         let mut energy = 0.0;
-        let mut ang_mom = 0.0;
+        let mut ang_mom = Vec3::default();
 
         for i in 0..n {
             let r = self.origin.add(self.rel_pos[i]);
@@ -289,7 +306,7 @@ impl Skyhook {
 
             // 动能 + 引力势能
             energy += 0.5 * m * v.dot(v) - MU * m / r.norm();
-            ang_mom += m * r.cross(v);
+            ang_mom = ang_mom.add(r.cross(v).scale(m));
         }
 
         // 弹性势能

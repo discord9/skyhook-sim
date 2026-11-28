@@ -19,7 +19,7 @@
 //! 所有函数对空指针都是安全的（no-op），因为 JS 侧在页面卸载时可能会乱序调用。
 
 use skyhook_core::control::HierarchicalController;
-use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec3, MU, R_EARTH};
 
 /// 与 CLI 一致的积分步长（`crates/skyhook-cli/src/main.rs` 的 `dt = 0.01`）。
 const DT: f64 = 0.01;
@@ -76,7 +76,7 @@ impl Sim {
     /// 推进一个物理步（含捕获/抛载事件与分层控制），然后刷新快照。
     fn step_once(&mut self) {
         if self.auto_capture && !self.captured && self.t >= CAPTURE_T {
-            self.sk.capture_payload(2000.0, Vec2::new(-40.0, 30.0));
+            self.sk.capture_payload(2000.0, Vec3::xy(-40.0, 30.0));
             self.captured = true;
             self.payload_mass = 2000.0;
         }
@@ -198,7 +198,7 @@ pub unsafe extern "C" fn sim_step_n(sim: *mut Sim, n: u32) {
 #[no_mangle]
 pub unsafe extern "C" fn sim_capture(sim: *mut Sim, mass: f64, dvx: f64, dvy: f64) {
     if let Some(s) = sim.as_mut() {
-        s.sk.capture_payload(mass, Vec2::new(dvx, dvy));
+        s.sk.capture_payload(mass, Vec3::xy(dvx, dvy));
         s.captured = true;
         s.payload_mass += mass;
         s.sync();

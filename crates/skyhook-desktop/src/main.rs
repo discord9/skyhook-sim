@@ -9,7 +9,7 @@
 
 use eframe::egui;
 use skyhook_core::control::HierarchicalController;
-use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec2, MU, R_EARTH};
+use skyhook_core::physics::{Skyhook, SkyhookConfig, Vec3, MU, R_EARTH};
 
 const DT: f64 = 0.01;
 const FRAME_STEPS: usize = 50;
@@ -83,7 +83,7 @@ impl Sim {
 
     fn step_once(&mut self) {
         if self.auto_capture && !self.captured && self.t >= CAPTURE_T {
-            self.sk.capture_payload(2000.0, Vec2::new(-40.0, 30.0));
+            self.sk.capture_payload(2000.0, Vec3::xy(-40.0, 30.0));
             self.captured = true;
             self.payload += 2000.0;
         }
@@ -218,7 +218,7 @@ impl App {
                 ui.selectable_value(&mut self.speed, x, format!("{x:.0}×"));
             }
             if ui.button("立即捕获 2 t").clicked() {
-                self.sim.sk.capture_payload(2000.0, Vec2::new(-40.0, 30.0));
+                self.sim.sk.capture_payload(2000.0, Vec3::xy(-40.0, 30.0));
                 self.sim.captured = true;
                 self.sim.payload += 2000.0;
                 self.flash_t = self.sim.t;
