@@ -175,6 +175,7 @@ struct App {
     hist: Vec<(f64, f64, f64, f64)>, // t, T_hub(kN), L0(m), e
     flash_t: f64,
     frames: usize,
+    show_help: bool,
     /// `--shot <path>`：跑若干帧后向合成器要一张自身截图，落盘为 PPM 后退出。
     shot: Option<String>,
     shot_requested: bool,
@@ -183,7 +184,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
         install_cjk_font(&cc.egui_ctx);
-        Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, shot: None, shot_requested: false }
+        Self { sim: Sim::new(mode), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, show_help: false, shot: None, shot_requested: false }
     }
 
     fn advance(&mut self, steps: usize) {
@@ -532,6 +533,18 @@ impl eframe::App for App {
             ui.add_space(2.0);
             self.ui(ui);
         });
+        if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
+            self.show_help = !self.show_help;
+        }
+        if self.show_help {
+            egui::Window::new("说明（按 ? 关闭）")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(HELP_TEXT).monospace());
+                });
+        }
         // 自截图：请求 -> 下一帧拿到 ColorImage -> 写 PPM -> 退出
         if let Some(path) = self.shot.clone() {
             if self.frames >= 30 && !self.shot_requested {
@@ -561,6 +574,22 @@ impl eframe::App for App {
         }
     }
 }
+
+const HELP_TEXT: &str = "\
+【三个视口】
+宏观轨道  地球(6371 km)与 520 km 轨道(6891 km，仅高 8%)按真实比例；橙箭头 = 主站推力
+          (大脑层近/远地点开关圆化)。100 km 系绳在此比例只有 6 px，给了最小可见长度。
+共转系绳  相机锁定主站→末端弦线；每段标 kN，颜色按 T/T_nom：灰<0.2 绿≈1 红>1.3；
+          弯曲量放大 ×50（真实纵向弛度约 150 m / 100 km）。
+末端 2 km 绳尖居中、100 m 网格；最后一段 10 km 比视口大，所以斜着出画。
+【底部三条曲线】与上方三视口同一时间轴
+T_hub(kN) 顶段张力。捕获瞬间冲到 ~358 kN，之后按轴向呼吸模态振荡；脊髓泄压阀开着时
+          几十秒收敛，关掉就一路振。
+L0(m)     绞盘段原长。只在 T_hub > 1.08·T_nom 时单向放绳；平静后小脑以 0.08 m/s 收回。
+e         质心偏心率。捕获/抛载各是一次冲量，会把它顶上去；大脑用 −k_e·e·r̂ 压回 0。
+【因果读法】e 阶跃 = 有冲量 → T_hub 尖峰 = 冲量传到顶部 → L0 抬升 = 泄压阀放绳卸力。
+【时间尺度】短跑 300 s 只看捕获与快环；轨道恢复要几千秒（一次捕获丢 31 m/s，500 N 需
+          ~80 分钟），所以圆化请切「长跑 25 ks」。";
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -603,6 +632,6 @@ fn main() -> eframe::Result<()> {
 
 impl App {
     fn new_dummy() -> Self {
-        Self { sim: Sim::new(Mode::Short), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, shot: None, shot_requested: false }
+        Self { sim: Sim::new(Mode::Short), paused: false, speed: 20.0, hist: Vec::new(), flash_t: -1e9, frames: 0, show_help: false, shot: None, shot_requested: false }
     }
 }
