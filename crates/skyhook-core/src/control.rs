@@ -9,6 +9,7 @@
 
 use crate::physics::{Skyhook, Vec2, MU, R_EARTH};
 
+#[derive(Clone)]
 pub struct HierarchicalController {
     pub enable_spinal: bool,
     pub enable_brain: bool,
@@ -157,6 +158,7 @@ impl HierarchicalController {
 /// - 反馈：`rate -= k_p * e`。`e = theta_target - theta_tip > 0` 表示系绳落后于计划相位，
 ///   需要加速 -> 收绳 -> rate 更负，符号自洽。
 /// - 总速率限幅 ±`max_rate`（交会模式按 RFC-0001 §2.3 传 0.1 m/s）；行程限幅 ±`trim_limit`。
+#[derive(Clone)]
 pub struct PhaseController {
     pub l0_ref: f64,          // 段 0 原长标称值（平衡态预拉伸值，m）
     pub plan_a: f64,          // 前馈三角形计划的收绳幅度 (m)

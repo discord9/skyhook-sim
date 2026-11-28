@@ -245,12 +245,15 @@ fn run_rendezvous_mode() {
         RDV_PHASE_ERR_DEG, plan_a, evals
     );
 
+    // 干跑一次拿到"端点实际会在哪"（确定性轨迹），再拿它当注入瞄准点跑正式的那次
+    let dry = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, plan_a, None);
     let off = run_rendezvous(
         &plan,
         false,
         Some("telemetry_rdv_off.csv"),
         RDV_PHASE_ERR_DEG,
         plan_a,
+        None,
     );
     let on = run_rendezvous(
         &plan,
@@ -258,6 +261,7 @@ fn run_rendezvous_mode() {
         Some("telemetry_rdv_on.csv"),
         RDV_PHASE_ERR_DEG,
         plan_a,
+        Some(dry.tip_at_tc),
     );
 
     println!("\n=== 交会模式对比 (t_c = {:.2}s) ===", plan.t_c);
@@ -326,7 +330,8 @@ fn run_rendezvous_mode() {
     let mut sweep_all_ok = true;
     for &offset in &RDV_SWEEP_DEG {
         let (a, n) = solve_plan(&plan, offset);
-        let o = run_rendezvous(&plan, true, None, offset, a);
+        let dry = run_rendezvous(&plan, true, None, offset, a, None);
+        let o = run_rendezvous(&plan, true, None, offset, a, Some(dry.tip_at_tc));
         // 验收判据（RFC-0001 §2.3）：miss < 50 m、dv < 5 m/s、捕获、峰值绞盘 <= 0.1 m/s、无松弛
         let ok = o.captured
             && o.miss < RDV_RFC_MISS
@@ -350,7 +355,7 @@ fn run_rendezvous_mode() {
         );
         // 机器可读行（scripts/check_rendezvous.py 解析这一行，避免解析上面这张表的列宽）
         println!(
-            "RDV_SWEEP offset_deg={:.1} a_m={:.3} evals={} phase_deg={:+.4} miss_m={:.2} along_m={:+.2} radial_m={:+.2} dv_ms={:.3} winch_mps={:.4} slack_s={:.2} captured={}",
+            "RDV_SWEEP offset_deg={:.1} a_m={:.3} evals={} phase_deg={:+.4} miss_m={:.3} along_m={:+.3} radial_m={:+.3} dv_ms={:.3} winch_mps={:.4} slack_s={:.2} captured={}",
             offset,
             a,
             n,

@@ -65,6 +65,7 @@ impl Default for SkyhookConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct Skyhook {
     pub origin: Vec2,         // 浮动原点（节点0的地心惯性坐标）
     pub rel_pos: Vec<Vec2>,   // 各节点相对原点的局部坐标 (m)

@@ -74,9 +74,12 @@ run has to be that long.
 **Rendezvous.** A ballistic payload is launched from 100 km 515 s before the tip-down
 crossing at 7949.8 s. With the tether 20° out of phase the tip misses by 18.3 km; the
 cerebellum's phase mode trims the cable (fed by an online secant solver on the signed
-along-track miss) and catches it: **16.0 m miss, 1.65 m/s closing speed**. The nine-point
-sweep (15…30° and −15…−30°) captures every case with 2–26 m of miss in 2–4 solver
-evaluations each.
+along-track miss) and brings the tip to the crossing. A second stage then aims the payload:
+a dry run of the same deterministic trajectory gives the tip's actual arrival point, and a
+3-iteration Newton solve spends **0.03 m/s of injection Δv** to land the payload there.
+Nine offsets (−30…30°) all capture with **0.000 m miss** (perfect state knowledge, so this is
+the mechanism limit, not the engineering one) and 0.7–3.5 m/s of closing speed, which the
+coupled reach envelope absorbs.
 
 ## Browser demo
 

@@ -254,8 +254,13 @@ pub struct RendezvousOutcome {
     pub miss_radial: f64,
     /// 全程松弛累计时长 (s)
     pub slack_s: f64,
+    /// 注入瞄准用掉的 Δv (m/s)
+    pub guide_dv: f64,
     /// 捕获余量 (m)：reach - (miss + dv*T_close)，>= 0 即判定捕获
     pub margin: f64,
+    /// t_c 时刻端点的实际位置/速度（干跑用它当注入瞄准点）
+    pub tip_at_tc: Vec2,
+    pub vel_at_tc: Vec2,
 }
 
 /// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 `offset_deg` 落后）。
@@ -268,6 +273,7 @@ pub fn run_rendezvous(
     csv: Option<&str>,
     offset_deg: f64,
     plan_a: f64,
+    aim: Option<Vec2>,
 ) -> RendezvousOutcome {
     let verbose = csv.is_some();
     let cfg = SkyhookConfig::default();
@@ -342,19 +348,69 @@ pub fn run_rendezvous(
         miss_along: f64::NAN,
         miss_radial: f64::NAN,
         slack_s: 0.0,
+        guide_dv: 0.0,
         margin: f64::NAN,
+        tip_at_tc: Vec2::default(),
+        vel_at_tc: Vec2::default(),
     };
     let mut slack_steps = 0usize;
+    let mut guide_dv = 0.0f64;
 
     for step in 0..=plan.step_c {
         let t = step as f64 * dt;
 
         // 载荷在起跳时刻出现，之后每步推进一步（与预扫描同样的整数步数）
         if step == plan.step_c - plan.launch_steps {
-            payload = Some(Payload {
-                pos: plan.launch.pos,
-                vel: plan.launch.vel,
-            });
+            let mut p = Payload { pos: plan.launch.pos, vel: plan.launch.vel };
+            // 注入瞄准：aim 由一次"干跑"给出（同一条确定性轨迹在 t_c 的端点实际位置），
+            // 于是这里只需解一个定解问题：改注入速度，让弹道在 t_c 落在 aim 上。
+            // 末段相对速度已到 800 m/s 量级，只有注入时刻的修正有意义（见 HANDOVER）。
+            if let Some(aim) = aim {
+                let t_go = plan.t_c - t;
+                let arrive = |v0: Vec2| -> Vec2 {
+                    let mut pp = p.pos;
+                    let mut pv = v0;
+                    for _ in 0..plan.launch_steps {
+                        Payload::kdk(&mut pp, &mut pv, dt);
+                    }
+                    pp
+                };
+                for _ in 0..3 {
+                    let got = arrive(p.vel);
+                    let err = aim.sub(got);
+                    if err.norm() < 0.05 {
+                        break;
+                    }
+                    let ex = arrive(p.vel.add(Vec2::new(1.0, 0.0))).sub(got);
+                    let ey = arrive(p.vel.add(Vec2::new(0.0, 1.0))).sub(got);
+                    let det = ex.x * ey.y - ex.y * ey.x;
+                    if det.abs() < 1e-9 {
+                        break;
+                    }
+                    let dx = (err.x * ey.y - err.y * ey.x) / det;
+                    let dy = (ex.x * err.y - ex.y * err.x) / det;
+                    let mut step = Vec2::new(dx, dy);
+                    let room = RDV_GUIDE_BUDGET - guide_dv;
+                    if step.norm() > room {
+                        step = step.scale(room / step.norm().max(1e-12));
+                    }
+                    if step.norm() < 1e-6 {
+                        break;
+                    }
+                    p.vel = p.vel.add(step);
+                    guide_dv += step.norm();
+                }
+                if verbose {
+                    println!(
+                        ">>> 注入瞄准: t={:.1}s  目标点偏差 {:.1} m  注入修正 {:.3} m/s <<<",
+                        t,
+                        aim.sub(plan.tip_pos).norm(),
+                        guide_dv
+                    );
+                }
+                let _ = t_go;
+            }
+            payload = Some(p);
         }
 
         // 相位误差：计划相位 theta_target(t) = theta_c - omega*(t_c - t)
@@ -374,6 +430,8 @@ pub fn run_rendezvous(
                 let u = v_tip.scale(1.0 / v_tip.norm());
                 let perp = Vec2::new(-u.y, u.x);
                 outcome.miss = miss;
+                outcome.tip_at_tc = r_tip;
+                outcome.vel_at_tc = v_tip;
                 outcome.dv = dv;
                 outcome.miss_along = r_err.dot(u);
                 outcome.miss_radial = r_err.dot(perp);
@@ -463,6 +521,7 @@ pub fn run_rendezvous(
     outcome.max_winch_rate = max_winch_rate;
     outcome.phase_err_end_deg = final_phase_err.to_degrees();
     outcome.slack_s = slack_steps as f64 * dt;
+    outcome.guide_dv = guide_dv;
     if verbose {
         println!(
             "  汇总[相位控制 {}]: L0 末值 {:.2} m (行程 {:+.2} m, 区间 {:.2}~{:.2} m), 绞盘峰值速率 {:.4} m/s, 相位误差末值 {:+.4} deg, 遥测: {}",
@@ -482,7 +541,7 @@ pub fn run_rendezvous(
 /// 求解器的试探点：跑一遍相位控制 ON 的交会（不写遥测、不打印过程），
 /// 返回目标量 f = 沿迹向脱靶 (m，有符号)。
 pub fn probe_along(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -> f64 {
-    run_rendezvous(plan, true, None, offset_deg, plan_a).miss_along
+    run_rendezvous(plan, true, None, offset_deg, plan_a, None).miss_along
 }
 
 /// 用割线法解前馈收绳幅度 A：目标量 f(A) = 沿迹向脱靶 (m)，零点即最小脱靶点。
