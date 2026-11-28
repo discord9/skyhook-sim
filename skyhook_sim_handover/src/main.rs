@@ -214,17 +214,16 @@ fn run_experiment(
 const RDV_DT: f64 = 0.01;
 /// 交会时刻的搜索中心：tip-down 穿越里离 8000 s 最近的那一次（实测 7949.8 s）
 const RDV_TARGET_T: f64 = 8000.0;
-/// 初始相位误差（deg）：负数 = 系绳落后于计划相位
-const RDV_PHASE_ERR_DEG: f64 = -20.0;
+/// 头条算例的初始相位误差（deg）：正数 = 系绳落后于计划相位（整条系绳绕质心刚性转 -offset）。
+/// 扫描表另跑 15/20/25/30 deg，每个偏差的前馈幅度 A 都由割线法在线求解，不再手调。
+const RDV_PHASE_ERR_DEG: f64 = 20.0;
 /// 载荷弹道起点高度（m）：从交会态沿二体轨道倒推到这个高度作为起跳点
 const RDV_CATCH_ALT: f64 = 100_000.0;
 /// 载荷质量（t）
 const RDV_PAYLOAD_MASS: f64 = 2_000.0;
-/// 前馈三角形计划的收绳幅度 A (m)。
-/// 初始按 250 m 起步，实测这个幅度是所需相位追赶量的 2.5 倍（±1 m 的 A 对应 ~80 m 的
-/// 末端 miss），最终定标到 60.5 m：纯前馈给出 ~5 deg、相位比例项再补 ~8 deg，
-/// 合计约 20 deg 中另外 ~7 deg 是系绳自身相对计划相位的自然漂移。
-const RDV_PLAN_A: f64 = 60.5;
+// 前馈三角形计划的收绳幅度 A (m) 已不再手调：之前定标到 60.5 m（只对 20 deg 成立），
+// 现在由 `solve_plan` 用割线法在线求解（±1 m 的 A 对应 ~70-80 m 的末端 miss，
+// 所以 20 deg 之外偏差越大、A 的最优值越偏，手调值不能复用）。
 /// 收绳段占交会窗口 [0, t_c] 的比例
 const RDV_PLAN_SHORT_FRAC: f64 = 0.55;
 /// 相位误差比例增益 (m/s per rad)。0.15 的起步值单独就会追过头（A=0 时末端反而跑到
@@ -402,12 +401,18 @@ struct RendezvousOutcome {
     phase_err_end_deg: f64,
 }
 
-/// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 20 deg 落后）。
+/// 跑一遍交会：`phase_control = false` 表示相位控制器不动作（系绳保持 `offset_deg` 落后）。
+/// `offset_deg` = 初始旋转相位落后量（正数，内部按 -offset 绕质心刚性旋转），
+/// `plan_a` = 前馈三角形计划的收绳幅度 A (m)，`csv = Some(path)` 时才写遥测——
+/// 求解器的试探点传 None：静默（不打印过程）且不落盘。
 fn run_rendezvous(
     plan: &RendezvousPlan,
     phase_control: bool,
-    csv_path: &str,
+    csv: Option<&str>,
+    offset_deg: f64,
+    plan_a: f64,
 ) -> RendezvousOutcome {
+    let verbose = csv.is_some();
     let cfg = SkyhookConfig::default();
     let dt = RDV_DT;
 
@@ -421,7 +426,7 @@ fn run_rendezvous(
     // 也就是说交会模式让小脑层的「相位模式」独占绞盘。
     let mut phase_ctrl = PhaseController::new(
         l0_ref,
-        RDV_PLAN_A,
+        plan_a,
         RDV_PLAN_SHORT_FRAC,
         RDV_KP,
         RDV_MAX_RATE,
@@ -429,8 +434,8 @@ fn run_rendezvous(
         RDV_RESTORE_MARGIN,
     );
 
-    // 初始相位误差：整条系绳绕质心刚性转 -20 deg
-    rotate_about_cm(&mut sim, RDV_PHASE_ERR_DEG * PI / 180.0);
+    // 初始相位误差：整条系绳绕质心刚性转 -offset_deg
+    rotate_about_cm(&mut sim, -offset_deg * PI / 180.0);
 
     let mut prev = tether_angle(&sim);
     let mut theta = prev;
@@ -443,24 +448,30 @@ fn run_rendezvous(
     let mut phase_err = wrap_pi(-theta + (plan.theta_c - plan.omega * plan.t_c));
     let mut final_phase_err = phase_err;
 
-    let file = File::create(csv_path).expect("无法创建 CSV 文件");
-    let mut writer = BufWriter::new(file);
-    writeln!(
-        writer,
-        "t,hub_tension_kn,tip_tension_kn,l0_m,phase_err_deg,miss_m,dv_ms"
-    )
-    .unwrap();
+    let mut writer = csv.map(|path| {
+        let file = File::create(path).expect("无法创建 CSV 文件");
+        let mut w = BufWriter::new(file);
+        writeln!(
+            w,
+            "t,hub_tension_kn,tip_tension_kn,l0_m,phase_err_deg,miss_m,dv_ms"
+        )
+        .unwrap();
+        w
+    });
 
-    println!(
-        "\n=== 交会实验: 相位控制 {} (初始相位误差 e = {:+.2} deg，系绳初始转 {:+.0} deg) ===",
-        if phase_control { "ON" } else { "OFF" },
-        phase_err.to_degrees(),
-        RDV_PHASE_ERR_DEG
-    );
-    println!(
-        "{:>7} | {:>10} | {:>9} | {:>10} | {:>10}",
-        "t(s)", "L0(m)", "dL0(m)", "phase(deg)", "winch(m/s)"
-    );
+    if verbose {
+        println!(
+            "\n=== 交会实验: 相位控制 {} (初始相位误差 e = {:+.2} deg，系绳初始转 {:+.0} deg, A = {:.2} m) ===",
+            if phase_control { "ON" } else { "OFF" },
+            phase_err.to_degrees(),
+            -offset_deg,
+            plan_a
+        );
+        println!(
+            "{:>7} | {:>10} | {:>9} | {:>10} | {:>10}",
+            "t(s)", "L0(m)", "dL0(m)", "phase(deg)", "winch(m/s)"
+        );
+    }
 
     let mut outcome = RendezvousOutcome {
         miss: f64::NAN,
@@ -498,18 +509,22 @@ fn run_rendezvous(
                 let dv = v_tip.sub(p.vel).norm();
                 outcome.miss = miss;
                 outcome.dv = dv;
-                println!(
-                    ">>> t_c = {:.2}s: miss = {:.1} m, dv = {:.2} m/s <<<",
-                    t, miss, dv
-                );
+                if verbose {
+                    println!(
+                        ">>> t_c = {:.2}s: miss = {:.1} m, dv = {:.2} m/s <<<",
+                        t, miss, dv
+                    );
+                }
                 if miss < RDV_TOL_MISS && dv < RDV_TOL_DV {
                     outcome.captured = true;
                     sim.capture_payload(RDV_PAYLOAD_MASS, p.vel.sub(v_tip));
-                    println!(
-                        ">>> 捕获成功：t = {:.2}s 末端钩住 {:.1} t 载荷（miss = {:.1} m, dv = {:.2} m/s）<<<",
-                        t, RDV_PAYLOAD_MASS / 1000.0, miss, dv
-                    );
-                } else {
+                    if verbose {
+                        println!(
+                            ">>> 捕获成功：t = {:.2}s 末端钩住 {:.1} t 载荷（miss = {:.1} m, dv = {:.2} m/s）<<<",
+                            t, RDV_PAYLOAD_MASS / 1000.0, miss, dv
+                        );
+                    }
+                } else if verbose {
                     println!(
                         ">>> 捕获失败：miss / dv 超出容差 ({:.0} m / {:.0} m/s) <<<",
                         RDV_TOL_MISS, RDV_TOL_DV
@@ -519,11 +534,11 @@ fn run_rendezvous(
         }
 
         // 遥测（每 50 步 = 0.5 s），miss/dv 只在 t_c 那一行之后有值
-        if step % 50 == 0 || step == plan.step_c {
+        if verbose && (step % 50 == 0 || step == plan.step_c) {
             let miss = if step == plan.step_c { outcome.miss } else { 0.0 };
             let dv = if step == plan.step_c { outcome.dv } else { 0.0 };
             writeln!(
-                writer,
+                writer.as_mut().unwrap(),
                 "{:.2},{:.3},{:.3},{:.3},{:.4},{:.2},{:.4}",
                 t,
                 sim.tensions[0] / 1000.0,
@@ -573,18 +588,62 @@ fn run_rendezvous(
     outcome.l0_max = l0_max;
     outcome.max_winch_rate = max_winch_rate;
     outcome.phase_err_end_deg = final_phase_err.to_degrees();
-    println!(
-        "  汇总[相位控制 {}]: L0 末值 {:.2} m (行程 {:+.2} m, 区间 {:.2}~{:.2} m), 绞盘峰值速率 {:.4} m/s, 相位误差末值 {:+.4} deg, 遥测: {}",
-        if phase_control { "ON" } else { "OFF" },
-        outcome.l0_end,
-        outcome.l0_end - l0_ref,
-        outcome.l0_min,
-        outcome.l0_max,
-        outcome.max_winch_rate,
-        outcome.phase_err_end_deg,
-        csv_path
-    );
+    if verbose {
+        println!(
+            "  汇总[相位控制 {}]: L0 末值 {:.2} m (行程 {:+.2} m, 区间 {:.2}~{:.2} m), 绞盘峰值速率 {:.4} m/s, 相位误差末值 {:+.4} deg, 遥测: {}",
+            if phase_control { "ON" } else { "OFF" },
+            outcome.l0_end,
+            outcome.l0_end - l0_ref,
+            outcome.l0_min,
+            outcome.l0_max,
+            outcome.max_winch_rate,
+            outcome.phase_err_end_deg,
+            csv.unwrap_or("-")
+        );
+    }
     outcome
+}
+
+/// 求解器的试探点：跑一遍相位控制 ON 的交会（不写遥测、不打印过程），返回末态相位误差 (deg)。
+fn probe(plan: &RendezvousPlan, offset_deg: f64, plan_a: f64) -> f64 {
+    run_rendezvous(plan, true, None, offset_deg, plan_a).phase_err_end_deg
+}
+
+/// 用割线法解前馈收绳幅度 A：末态相位误差 f(A) 在实测范围内单调（见 HANDOVER），
+/// 先跑两个试探点再割线，2~3 次即收敛；每次评估是一次完整的交会仿真（约 0.2 s）。
+///
+/// 两个试探点取 A=0（比例项独自追赶的端点，f>0）和 A=60（旧的手调值 60.5 m 所在位置，
+/// 20 deg 附近已接近最优），于是 20 deg 时第一次割线就落在 59.5、30 deg 时落在 34.9；
+/// A 被夹在 [0, 380] m，与绞盘速率/行程限幅给出的可行域一致。
+fn solve_plan(plan: &RendezvousPlan, offset_deg: f64) -> (f64, usize) {
+    let mut a0 = 0.0;
+    let mut f0 = probe(plan, offset_deg, a0);
+    let mut a1 = 60.0;
+    let mut f1 = probe(plan, offset_deg, a1);
+    let mut evals = 2;
+    for _ in 0..4 {
+        if f1.abs() < 0.02 {
+            break;
+        }
+        let denom = f1 - f0;
+        if denom.abs() < 1e-9 {
+            break;
+        }
+        let mut a2 = a1 - f1 * (a1 - a0) / denom;
+        if !a2.is_finite() {
+            a2 = 0.5 * (a0 + a1);
+        }
+        a2 = a2.clamp(0.0, 380.0);
+        if (a2 - a1).abs() < 0.2 {
+            break;
+        }
+        a0 = a1;
+        f0 = f1;
+        a1 = a2;
+        f1 = probe(plan, offset_deg, a1);
+        evals += 1;
+    }
+    (a1, evals)
 }
 
 /// `--rendezvous` 入口：预扫描一次，然后 OFF / ON 各跑一遍并打印对比
@@ -610,15 +669,34 @@ fn run_rendezvous_mode() {
     );
     println!("  层次控制器在本模式下不接入（相位模式独占 rest_len[0]，大脑推力会推走交会点）");
     println!(
-        "  20 deg 相位误差对应的末端偏离: {:.1} km；控制器 A = {:.1} m, k_p = {:.2} m/s/rad, 限速 {:.2} m/s",
+        "  {:.0} deg 相位误差对应的末端偏离: {:.1} km；前馈幅度 A 由割线法在线求解, k_p = {:.2} m/s/rad, 限速 {:.2} m/s",
+        RDV_PHASE_ERR_DEG,
         2.0 * 80_000.0 * (0.5 * RDV_PHASE_ERR_DEG.to_radians()).sin().abs() / 1000.0,
-        RDV_PLAN_A,
         RDV_KP,
         RDV_MAX_RATE
     );
 
-    let off = run_rendezvous(&plan, false, "telemetry_rdv_off.csv");
-    let on = run_rendezvous(&plan, true, "telemetry_rdv_on.csv");
+    // 头条算例：先在 20 deg 上解 A（OFF / ON 两遍共用同一个 A，对比只差相位控制）
+    let (plan_a, evals) = solve_plan(&plan, RDV_PHASE_ERR_DEG);
+    println!(
+        "  求解: offset {:.0} deg -> A = {:.2} m（{} 次交会仿真评估）",
+        RDV_PHASE_ERR_DEG, plan_a, evals
+    );
+
+    let off = run_rendezvous(
+        &plan,
+        false,
+        Some("telemetry_rdv_off.csv"),
+        RDV_PHASE_ERR_DEG,
+        plan_a,
+    );
+    let on = run_rendezvous(
+        &plan,
+        true,
+        Some("telemetry_rdv_on.csv"),
+        RDV_PHASE_ERR_DEG,
+        plan_a,
+    );
 
     println!("\n=== 交会模式对比 (t_c = {:.2}s) ===", plan.t_c);
     println!(
@@ -678,6 +756,37 @@ fn run_rendezvous_mode() {
         } else {
             "否"
         }
+    );
+    // 扫描：15..30 deg，每行独立求解 A（相位控制 ON、静默，不写遥测）
+    println!("\n=== 相位偏差扫描（每行独立求解 A，相位控制 ON） ===");
+    println!(
+        "{:>10} | {:>9} | {:>4} | {:>13} | {:>9} | {:>9} | {:>6} | {:>6}",
+        "offset(deg)", "A(m)", "eval", "末态相位(deg)", "miss(m)", "dv(m/s)", "捕获", "验收"
+    );
+    let mut sweep_all_ok = true;
+    for &offset in &[15.0, 20.0, 25.0, 30.0] {
+        let (a, n) = solve_plan(&plan, offset);
+        let o = run_rendezvous(&plan, true, None, offset, a);
+        // 操作判据用模式自己的捕获框（RDV_TOL_MISS/RDV_TOL_DV）；150 m 只是更严的参考线，
+        // 相位零点并不等于脱靶最小点（缆长回位残差会带来 ~1-2 m A 的偏移），见 HANDOVER
+        let ok = o.captured && o.phase_err_end_deg.abs() < 0.1;
+        sweep_all_ok &= ok;
+        println!(
+            "{:10.0} | {:9.2} | {:4} | {:13.4} | {:9.1} | {:9.3} | {:>6} | {:>6}",
+            offset,
+            a,
+            n,
+            o.phase_err_end_deg,
+            o.miss,
+            o.dv,
+            if o.captured { "是" } else { "否" },
+            if ok { "通过" } else { "失败" }
+        );
+    }
+    println!(
+        "  扫描结论: 捕获 + |末态相位| < 0.1 deg —— {}（捕获框 {:.0} m）",
+        if sweep_all_ok { "全部通过" } else { "存在失败行" },
+        RDV_TOL_MISS
     );
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
