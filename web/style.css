@@ -27,9 +27,9 @@ figure {
 }
 
 figure canvas { display: block; flex: 1 1 auto; width: 100%; min-height: 0; }
-/* 宏观视口可拖拽改 yaw/pitch（触屏也要能用，所以禁掉默认手势） */
-#c-macro { touch-action: none; cursor: grab; }
-#c-macro:active { cursor: grabbing; }
+/* 宏观视口与系绳视口都可拖拽改 yaw/pitch（触屏也要能用，所以禁掉默认手势） */
+#c-macro, #c-tether { touch-action: none; cursor: grab; }
+#c-macro:active, #c-tether:active { cursor: grabbing; }
 
 figcaption {
   flex: none; padding: 3px 8px; font-size: 11px; color: #7f9cbd;

@@ -278,7 +278,7 @@ pub unsafe extern "C" fn sim_capture(sim: *mut Sim, mass: f64, dvx: f64, dvy: f6
 #[no_mangle]
 pub unsafe extern "C" fn sim_release(sim: *mut Sim, mass: f64) {
     if let Some(s) = sim.as_mut() {
-        s.sk.release_payload(mass);
+        s.sk.release_payload(mass, Vec3::default());   // 无分离残差 = 旧行为（dv_error = 0）
         s.released = true;
         s.payload_mass = (s.payload_mass - mass).max(0.0);
         s.sync();
