@@ -156,7 +156,7 @@ impl HierarchicalController {
 ///   归位必须精确：`rest_len[0]` 的残差会 1:1 变成末端半径误差，直接计进 miss。
 /// - 反馈：`rate -= k_p * e`。`e = theta_target - theta_tip > 0` 表示系绳落后于计划相位，
 ///   需要加速 -> 收绳 -> rate 更负，符号自洽。
-/// - 总速率限幅 ±`max_rate`（默认 0.12 m/s，现有绞盘能力）；行程限幅 ±`trim_limit`。
+/// - 总速率限幅 ±`max_rate`（交会模式按 RFC-0001 §2.3 传 0.1 m/s）；行程限幅 ±`trim_limit`。
 pub struct PhaseController {
     pub l0_ref: f64,          // 段 0 原长标称值（平衡态预拉伸值，m）
     pub plan_a: f64,          // 前馈三角形计划的收绳幅度 (m)

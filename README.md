@@ -50,9 +50,10 @@ run has to be that long.
 
 **Rendezvous.** A ballistic payload is launched from 100 km 515 s before the tip-down
 crossing at 7949.8 s. With the tether 20° out of phase the tip misses by 18.3 km; the
-cerebellum's phase mode trims the cable (fed by an online secant solver for the trim
-amplitude) and catches it: **84.9 m miss, 1.25 m/s closing speed**. The 15°/20°/25°/30°
-sweep captures every case.
+cerebellum's phase mode trims the cable (fed by an online secant solver on the signed
+along-track miss) and catches it: **16.0 m miss, 1.65 m/s closing speed**. The nine-point
+sweep (15…30° and −15…−30°) captures every case with 2–26 m of miss in 2–4 solver
+evaluations each.
 
 ## Design notes worth knowing
 
