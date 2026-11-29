@@ -110,7 +110,7 @@ def campaign(thrust, drag, grid=None):
         s = line.strip()
         if s.startswith("可持续载荷"):
             headline = s
-            # 可持续载荷 ≈ 250 kg/圈（51.55 t/天），受限于 大气进入
+            # 节拍由补能恢复决定（见 --campaign-duty）；--campaign 的"每圈一件"只是上界参考
             boundary = float(s.split("≈")[1].split("kg")[0].strip())
             continue
         if "|" not in s or "质量kg" in s:
