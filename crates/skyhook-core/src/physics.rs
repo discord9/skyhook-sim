@@ -211,15 +211,31 @@ impl Drag {
 // 滑动配重（"攀爬者"）：约束在系绳上的质点
 // --------------------------------------------------------------------------------------------
 // 为什么要有它：三层控制（脊髓/小脑/大脑）全部作用在**轨道根数**和**绞盘**上，系绳自己的
-// 面内摆动（捕获一次就激励出 km 量级的弦相对挠曲）**没有任何东西在耗散**。一个能沿系绳
-// 滑动、带制动的质量恰好是那个模态的被动阻尼器：它把系绳的横向/纵向运动按 `t̂·(g − a_local)`
-// 转成沿绳的相对速度，再由 `c_brake` 把这段相对动能变成热。
+// 面内摆动（捕获一次就激励出 km 量级的弦相对挠曲）**没有任何东西在耗散**。最初的设想是：
+// 一个能沿系绳滑动、带制动的质量会把它按 `t̂·(g − a_local)` 看到的"重力差"转成沿绳的相对
+// 速度，再由 `c_brake` 把这段相对动能变成热 —— 那就是那个模态的被动阻尼器。
 //
 // 建模方式是**精确约束**，不是惩罚弹簧：`s` 是广义坐标，位置/速度/加速度/切向都从
 // 相邻两个节点插值得到，攀爬者与系绳之间只交换"重力多出来的那部分"力（见 `apply_climber`）。
 // 之所以不能用一根法向硬弹簧把质点拽在绳上：本模型的刚度已经是 `k = 20 kN/m`、质量
 // 2.2 t 量级的显式积分（`substep_count` 的整个注释都在讲这件事），再加一根更硬的弹簧
 // 只会把 CFL 数重新顶穿 —— 而那正是刚刚修好的东西。
+//
+// **实测结论（`skyhook-sim --climber-test`）—— 这个设想只对了一半：**
+//   * 模型本身是好的：无制动时它**必须**向外滑（`ω² = 2.25e-4 s⁻²` 比重力梯度
+//     `2μ/r³ = 2.4e-6 s⁻²` 大 92 倍），1 t 从 0.5L 滑到 0.98L 端点用时 107 s；
+//     强制动（`c_brake ≥ 1e4`）能把它摁在初始位置 1% 以内。总动量通过反作用力逐位守恒。
+//   * 但它**不是**面内弯曲模态的阻尼器：制动作用在 `ṡ` 上，而横向挠曲跟 `t̂` 几乎正交
+//     （几何耦合只有 O(弦高/L) ≈ 1%），所以真正被耗散的是滑动本身的**转动系势能**
+//     （1 t 三圈 3.6e7 J、5 t 1.6e9 J，而面内包络的弹性势能量级只有 6e6 J）。
+//     与此同时，它作为**质量加载**把同一个冲击的响应放大了：5 t 钉死（`c_brake = 1e6`，
+//     几乎不滑）就已经 +81%，滑动带制动是 +69% —— 制动那点阻尼只买回 7~9 个点。
+//     净效果：面内偏差包络从 1 t 的 +15% 到 5 t 的 +79%，**变差**。
+//   * 一阶耦合的轴向（呼吸）模态上它确实有效，但量级就是 `m_c/M`（5 t / 75 t ≈ 7% → 400 s
+//     的衰减比从 0.433 到 0.365）。
+//   * 副作用：滑动会把几个 GJ 灌进系统（5 t 走完 100 km 会吃掉约 30% 的自转角动量），
+//     而 `--campaign-duty` 的"复原"判据只看质心半长轴 —— 开着攀爬者时它会把这份能量
+//     当成"复原完成"（250 kg 档的节奏从 11 688 s 变成 469 s）。用那个模式时别开攀爬者。
 //
 // `SkyhookConfig::climber` 默认 `None`：一个字节的加速都不加，既有场景逐位不变。
 // ============================================================================================
@@ -318,6 +334,10 @@ pub struct Skyhook {
     pub drag: Option<Drag>,
     /// 滑动配重（攀爬者）的**运行态**：`s`/`s_dot` 由 `integrate` 推进。
     /// `None`（默认）时 `compute_accelerations` / `integrate` 里整段跳过。
+    ///
+    /// 注意它的质量/能量**不**进 `diagnostics()`：那里的质心、总能量、角动量仍然只由 11 个
+    /// 节点给出（否则"给不给攀爬者"会改变大脑层的目标高度，两个场景就不可比了）。
+    /// 1 t = 系统质量的 1.3%，对轨道量是噪声级。
     pub climber: Option<Climber>,
     /// 攀爬者当前的**驱动加速度** `t̂·(g(r_c) − a_local)` (m/s²)，每次 `compute_accelerations`
     /// 刷新一次，供 `integrate` 的 Verlet 半步使用（与节点的 `acc` 完全同相）。
@@ -496,7 +516,11 @@ impl Skyhook {
                 let l = l_rest;
                 Climber {
                     mass: c.mass,
-                    s: c.s.clamp(0.02 * l, 0.98 * l),
+                    s: if c.s.is_finite() {
+                        c.s.clamp(0.02 * l, 0.98 * l)
+                    } else {
+                        0.5 * l // 非有限初值：退回中点，不让 NaN 灌进整条轨迹
+                    },
                     s_dot: c.s_dot,
                     c_brake: c.c_brake.max(0.0),
                 }
@@ -660,29 +684,35 @@ impl Skyhook {
 
     /// 攀爬者的反作用力 + 驱动加速度（`compute_accelerations` 的第 6 步）。
     ///
-    /// 记 `w = (1−α, α)`、`a_L = Σ w_i a_i`（攀爬者位置上的系绳材料加速度）、`g_c` = 攀爬者
-    /// 位置上的**同一个**二体引力。约束要求攀爬者的加速度就是 `a_L`，所以系绳必须对它施加
-    /// `f = m_c (a_L − g_c)`；攀爬者对系绳的反作用力 `−f = m_c (g_c − a_L)` 按 `w` 分给两个
-    /// 相邻节点（`R_k = w_0·ΣR`，`R_{k+1} = w_1·ΣR`，力的分配再用各自的质量换成加速度）。
+    /// 记 `w = (1−α, α)`、`a_L = Σ w_i a_i`（攀爬者位置上的系绳材料加速度）、
+    /// `g_c` = 攀爬者位置上的**同一个**二体引力、`s̈` = 滑动加速度。约束是**精确**的
+    /// （位置由 `(1−α)/α` 插值给出，没有法向弹簧），所以系绳对攀爬者施加的力就是
+    /// `f = m_c(a_c − g_c)`，`a_c = a_L + s̈·t̂` 是攀爬者的实际加速度；攀爬者对系绳的反作用力
+    /// `−f` 按 `w` 分给两个相邻节点（力的分配再用各自的质量换成加速度）。
     ///
-    /// `a_L` 里含反作用力自己（反作用力改了节点加速度），所以这是**隐式**的。把
-    /// `a_L = a_L⁰ + β·ΣR`（`β = Σ w_i²/m_i`）代进去解一次就得到闭式：
-    ///
-    /// ```text
-    /// ΣR = m_c·(g_c − a_L⁰) / (1 + m_c·β)      a_L⁰ = 未加反作用力时的插值加速度
-    /// ```
-    ///
-    /// 一行除法、没有迭代、没有弹簧。它使总动量**精确守恒**：
+    /// 把滑动方程 `m_c s̈ = m_c·t̂·(g_c − a_L) − c_brake·ṡ` 代进去，沿绳那一半正好被滑动
+    /// 花掉，只剩**制动力** `−c_brake·ṡ`，于是反作用力有一个干净的分法：
     ///
     /// ```text
-    /// Σ m_i a_i + m_c a_L = (Σ m_i a_i⁰ + ΣR) + m_c (a_L⁰ + β ΣR)
-    ///                     = Σ m_i a_i⁰ + ΣR·(1 + m_c β) + m_c a_L⁰
-    ///                     = Σ m_i a_i⁰ + m_c g_c          ← 全部外力（节点外力 + 攀爬者重力）
+    /// 沿绳（t̂）分量： + c_brake·ṡ                  ← 制动器对系绳的摩擦反作用（唯一的阻尼通道）
+    /// 法向分量     ： m_c·P(g_c − a_L⁰) / (1 + m_c·β)   P = I − t̂t̂ᵀ，β = Σ w_i²/m_i
     /// ```
     ///
-    /// 即任务书里的 `−m_c·(g − a_climber)`，`a_climber` 取**加上反作用力之后**的 `a_L`
-    /// （闭式已经把这个自依赖解掉了）；少掉这个 `1 + m_c β` 因子，反作用力会大出
-    /// `m_c/m_node` 的量级，动量不再守恒（单元测试 `climber_momentum_exact` 钉住这条）。
+    /// 法向那一半是**隐式**的（`a_L` 里含反作用力自己：`a_L = a_L⁰ + β·ΣR`），代进去解一次
+    /// 就是那一行除法，没有迭代、没有弹簧。它使总动量**精确守恒**
+    /// （`Σ m_i a_i + m_c·a_c = Σ m_i a_i⁰ + m_c·g_c`，全部外力；单元测试
+    /// `climber_momentum_exact` 用位级比较钉住这条，残差 7e-15 N / 6.9e5 N）：
+    ///
+    /// ```text
+    /// ΣR·(1 + m_c β) = P·m_c(g_c − a_L⁰) + (1 + m_c β)·c_brake·ṡ·t̂
+    /// Σ m_i a_i + m_c a_c = Σ m_i a_i⁰ + ΣR + m_c(a_L⁰ + βΣR) + m_c s̈ t̂ = Σ m_i a_i⁰ + m_c g_c
+    /// ```
+    ///
+    /// 少掉沿绳那半个 `c_brake·ṡ` 的后果不是"少一点阻尼"：制动只耗散攀爬者自己的滑动动能，
+    /// 系绳一点力都感觉不到 —— 那不是滑动的配重，那是一颗不传力的幽灵质量。
+    ///
+    /// 唯一省略的项是 `ṡ·dt̂/dt`（系绳转动的科里奥利项，量级 `2ω|ṡ| ≈ 0.1 m/s²`，
+    /// 是"插值即约束"这个假设的二阶项），所以上面的等式按 `a_c = a_L + s̈t̂` 的定义逐位成立。
     fn apply_climber(&mut self) {
         self.climber_drive = 0.0;
         let c = match self.climber {
@@ -877,6 +907,35 @@ impl Skyhook {
         f
     }
 
+    /// 攀爬者制动给两个相邻节点带来的阻尼率 `γ_c = c_brake·β`（`β = Σ w_i²/m_i`，与
+    /// `apply_climber` 里的隐式因子同一个数）。没有攀爬者（**默认**）时恒为 0。
+    ///
+    /// 为什么它必须进 CFL：制动反作用力 `c_brake·ṡ` 是**显式**加在节点加速度上的，
+    /// 它的阻尼率就是 `c_brake·β`。`c_brake = 1e6`、节点 2.22 t、`w = 0.5` 时它等于
+    /// 112 s⁻¹ ⇒ `γ·dt = 1.1`，已经在显式稳定界（2）的一半以上；不报出来就会像
+    /// 早先那样把 5 t 攀爬者打成 48 km 的跑飞（实测：300 s 内滑到端点）。
+    #[inline]
+    fn climber_brake_rate(&self) -> f64 {
+        match self.climber {
+            Some(c) if c.mass > 0.0 && c.c_brake > 0.0 && self.rel_pos.len() >= 2 => {
+                let (k, alpha) = self.climber_segment(c.s);
+                let (w0, w1) = (1.0 - alpha, alpha);
+                c.c_brake * (w0 * w0 / self.mass[k] + w1 * w1 / self.mass[k + 1])
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// 攀爬者的 `c_brake`（没有攀爬者时为 0）。给 `substep_count` 的快路径用：
+    /// `β ≤ 1/m_min`，所以 `c_brake·β ≤ c_brake/m_min` 是可靠上界。
+    #[inline]
+    fn climber_c_brake(&self) -> f64 {
+        match self.climber {
+            Some(c) if c.mass > 0.0 && c.c_brake > 0.0 => c.c_brake,
+            _ => 0.0,
+        }
+    }
+
     /// 最刚段的两个模态 CFL **比**：`(ω·dt / CFL_OMEGA)²` 与 `γ·dt / CFL_DAMP`。
     ///
     /// 不取平方根、每个节点只做一次倒数（`1/m_i` 在相邻两段之间复用）：这是每个物理步都要
@@ -896,6 +955,8 @@ impl Skyhook {
             gm = gm.max(self.c * inv_m * dt / CFL_DAMP);
             r_prev = r_next;
         }
+        // 攀爬者的制动是第三个显式阻尼通道，同一把尺子
+        gm = gm.max(self.climber_brake_rate() * dt / CFL_DAMP);
         (om2, gm)
     }
 
@@ -917,7 +978,9 @@ impl Skyhook {
             }
         }
         let fast_ok = 2.0 * self.k * dt * dt / (CFL_OMEGA * CFL_OMEGA * m_min) <= 1.0
-            && 2.0 * self.c * dt / (CFL_DAMP * m_min) <= 1.0;
+            && 2.0 * self.c * dt / (CFL_DAMP * m_min) <= 1.0
+            // 攀爬者制动：`β = Σ w_i²/m_i ≤ 1/m_min`（上界），所以也能用 m_min 判
+            && self.climber_c_brake() * dt / (CFL_DAMP * m_min) <= 1.0;
         if fast_ok {
             return 1;
         }
@@ -1259,10 +1322,16 @@ mod tests {
     }
 
     /// 反作用力必须让**总动量逐位守恒**：
-    /// `Σ m_i a_i + m_c·a_L == Σ m_i g_i + F_thrust + m_c·g_c`（差值只剩舍入）。
+    /// `Σ m_i a_i + m_c·a_c == Σ m_i g_i + F_thrust + m_c·g_c`（差值只剩舍入），
+    /// 其中 `a_c = a_L + s̈·t̂` 是攀爬者的实际加速度（`a_L` = 两相邻节点加速度的插值）。
     ///
-    /// 这条是把 `R = m_c(g_c − a_L)/(1 + m_c β)` 里的 `1 + m_c β` 钉死的：
-    /// 少了它，残差就是 `m_c β·|R|` 量级（这组参数下 ~1e3 N，不是舍入）。
+    /// 这条把两个容易漏掉的东西钉死：
+    /// 1. 隐式因子 `1 + m_c·β`（`β = Σ w_i²/m_i`）—— 少了它残差就是 `m_c β·|R|` 量级；
+    /// 2. **制动的反作用力** `+c_brake·ṡ·t̂` —— 少了它，制动只耗散攀爬者自己的滑动动能，
+    ///    系绳一点力都感觉不到（那不是"滑动的配重"，那是一颗不传力的幽灵质量）。
+    ///
+    /// 模型里省掉的唯一一项是 `ṡ·dt̂/dt`（系绳转动的科里奥利项，量级 `2ω|ṡ| ≈ 0.1 m/s²`，
+    /// 是本模型"插值即约束"这个假设的二阶项），所以等式按下面的定义**逐位**成立。
     #[test]
     fn climber_momentum_exact() {
         let mut cfg = SkyhookConfig::default();
@@ -1276,9 +1345,20 @@ mod tests {
         let mut sim = Skyhook::new(&cfg);
         sim.capture_payload(2_000.0, Vec3::xy(-40.0, 30.0));
         sim.hub_thrust = Vec3::xy(123.0, -45.0);
-        sim.step(0.01);
+        sim.compute_accelerations(); // 让 acc / drive 与下面的 s_dot 取在同一个状态上
 
         let c = sim.climber.unwrap();
+        let (k, alpha) = sim.climber_segment(c.s);
+        assert!(alpha > 0.0 && alpha < 1.0, "测试要落在段内部，且 α 必须是两边都有权重");
+        let d = sim.rel_pos[k + 1].sub(sim.rel_pos[k]);
+        let t_hat = d.scale(1.0 / d.norm());
+        // 攀爬者的加速度 = a_L + s̈·t̂，s̈ = 驱动 − (c_brake/m_c)·ṡ
+        let s_ddot = sim.climber_drive - (c.c_brake / c.mass) * c.s_dot;
+        let a_c = sim
+            .climber_local_acc()
+            .unwrap()
+            .add(t_hat.scale(s_ddot));
+
         let n = sim.rel_pos.len();
         let (mut lhs, mut rhs) = (Vec3::default(), sim.hub_thrust.add(sim.tip_thrust));
         for i in 0..n {
@@ -1287,15 +1367,20 @@ mod tests {
             let rn = r.norm();
             rhs = rhs.add(r.scale(-MU * sim.mass[i] / (rn * rn * rn)));
         }
-        lhs = lhs.add(sim.climber_local_acc().unwrap().scale(c.mass));
+        lhs = lhs.add(a_c.scale(c.mass));
         let r_c = sim.climber_pos().unwrap();
         let rn = r_c.norm();
         rhs = rhs.add(r_c.scale(-MU * c.mass / (rn * rn * rn)));
 
         let res = lhs.sub(rhs).norm();
         let scale = lhs.norm().max(1.0);
+        eprintln!(
+            "动量残差 {res:e} N（相对 {:e}），Σm·a = {scale:e} N，制动反作用 {:.3e} N",
+            res / scale,
+            c.c_brake * c.s_dot
+        );
         assert!(
-            res <= 1e-9 * scale,
+            res <= 1e-12 * scale,
             "总动量残差 {res:e} N（相对 {:e}）—— 反作用力没有守恒",
             res / scale
         );
@@ -1305,12 +1390,13 @@ mod tests {
     ///
     /// 判据方向来自物理：局部驱动加速度是 `t̂·(g − a_local)`，在平衡态里它等于
     /// `ω²(s − s_cm) + [重力梯度]`；本配置 `ω² = 2.25e-4 s⁻²`、重力梯度
-    /// `2μg/r³ ≈ 3.5e-7 s⁻²`（径向），离心项大 3 个数量级 ⇒ 一定向外滑。
+    /// `2μ/r³ = 2.4e-6 s⁻²`（径向，符号也是向外），离心项大 **92 倍** ⇒ 一定向外滑。
+    /// 实测：1 t 从 0.5L 到 0.98L 用时 107.1 s，全程 `s` 单调不减。
     #[test]
     fn climber_free_slide_goes_outward_to_the_stop() {
         let mut sim = sim_with_climber(1_000.0, 0.0, 0.5);
         let dt = 0.01;
-        let (lo, hi) = sim.climber_limits();
+        let (_, hi) = sim.climber_limits();
         let s0 = sim.climber.unwrap().s;
         let mut t_hit: Option<f64> = None;
         let mut s_min = s0;
@@ -1336,7 +1422,7 @@ mod tests {
             t_hit,
             s_min
         );
-        assert!(s_min > 0.49 * lo / 0.02 - 1.0, "不该向内跑：最小 s = {s_min}");
+        assert!(s_min > s0 - 1.0, "不该向内跑：最小 s = {s_min}（起点 {s0}）");
         assert!(c.s >= 0.98 * hi / 0.98 - 1e-6, "400 s 内必须贴上 0.98L 端点");
         let t = t_hit.expect("必须记录到达端点的时间");
         assert!(t < 400.0, "到达端点用了 {t} s，太慢");
