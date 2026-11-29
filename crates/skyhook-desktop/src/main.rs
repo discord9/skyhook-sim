@@ -302,6 +302,12 @@ struct Sim {
     max_abs_z: f64,
     /// 负载/捕获配置（控制栏可改）
     load: Load,
+    /// 系统失效（塌陷/坠入地球）：一旦置位就冻结仿真，HUD 与宏观视口显示原因
+    fault: Option<String>,
+    /// 主站张力连续为 0 的累计时间（秒），配合质心下降判据
+    slack_t: f64,
+    /// 上一帧的质心高度（米），用于"张力为 0 且在下降"判据
+    prev_alt: f64,
     /// 周期作业状态：已完成的圈数、事件计数、上/下穿越的去抖标志
     seq_rot: usize,
     seq_k: usize,
@@ -338,6 +344,9 @@ impl Sim {
             payload: 0.0,
             auto_capture: load.auto,
             load,
+            fault: None,
+            slack_t: 0.0,
+            prev_alt: f64::INFINITY,
             seq_rot: 0,
             seq_k: 0,
             seq_down_armed: true,
@@ -382,6 +391,9 @@ impl Sim {
     }
 
     fn step_once(&mut self) {
+        if self.fault.is_some() {
+            return; // 已失效：冻结（图表不再延长，HUD 显示原因）
+        }
         if self.auto_capture && !self.captured && self.t >= CAPTURE_T {
             let (m, dz) = (self.load.mass, self.load.dz);
             self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, dz));
@@ -443,6 +455,29 @@ impl Sim {
         }
         self.sk.step(DT);
         self.t += DT;
+        // ---- 失效判据：坠入地球 / 张力长期为 0 且质心在下降
+        {
+            let (cm, _, _, _) = self.sk.diagnostics();
+            let r = cm.norm();
+            let alt = r - R_EARTH;
+            if !alt.is_finite() || r <= R_EARTH || alt < 0.0 {
+                self.fault = Some(format!("质心高度 {:.0} km，已进入地球", alt / 1e3));
+            } else if self.sk.tensions[0] <= 0.0 {
+                self.slack_t += DT;
+                if self.slack_t > 3.0 && alt < self.prev_alt {
+                    self.fault = Some(format!(
+                        "主站张力连续 {:.1} s 为 0 且质心在下降（{:.0} km）",
+                        self.slack_t,
+                        alt / 1e3
+                    ));
+                }
+            } else {
+                self.slack_t = 0.0;
+            }
+            if alt.is_finite() {
+                self.prev_alt = alt;
+            }
+        }
         self.steps += 1;
         for q in &self.sk.rel_pos {
             let az = q.z.abs();
@@ -622,6 +657,8 @@ struct App {
     panel_pos: [Option<egui::Pos2>; 4],
     /// 控制栏「负载」组的当前值（重置回到默认）
     load: Load,
+    /// `--until <s>`：跑到该仿真时刻就停（默认 None = 各模式自己的结束条件）
+    until: Option<f64>,
     /// 上一帧各面板是否可见（用于"从关闭变打开 ⇒ 回默认格子"）
     prev_show: [bool; 4],
     /// 上一帧各面板的实际矩形（自检/调试用）
@@ -666,6 +703,7 @@ impl App {
             reserved_bottom: 0.0,
             panel_pos: [None; 4],
             load,
+            until: None,
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
@@ -674,6 +712,14 @@ impl App {
     }
 
     fn advance(&mut self, steps: usize) {
+        if self.sim.fault.is_some() {
+            return; // 系统失效：冻结
+        }
+        if let Some(until) = self.until {
+            if self.sim.t >= until {
+                return; // --until：跑到指定仿真时刻就停
+            }
+        }
         if self.sim.mode == Mode::Long && self.sim.t >= LONG_CAP_T {
             return; // 长跑封顶，避免帧率被无限仿真拖垮
         }
@@ -811,14 +857,24 @@ impl App {
         });
 
         ui.separator();
+        let fnum = |v: f64, prec: usize| -> String {
+            if v.is_finite() { format!("{v:.prec$}") } else { "—".to_string() }
+        };
+        if let Some(reason) = &self.sim.fault {
+            ui.label(
+                egui::RichText::new(format!("系统失效：{reason}（仿真已冻结，按「重置」清除）"))
+                    .monospace()
+                    .color(egui::Color32::from_rgb(255, 110, 110)),
+            );
+        }
         ui.label(
             egui::RichText::new(format!(
-                "t = {:8.2} s   T_hub = {:6.1} kN ({:.3} T_nom)   a = {:7.2} km   e = {:.5}   {}{}",
+                "t = {:8.2} s   T_hub = {:6.1} kN ({:.3} T_nom)   a = {:>7} km   e = {:>8}   {}{}",
                 snap.t,
                 snap.t_hub / 1e3,
                 snap.t_hub / snap.t_nom,
-                snap.a_alt,
-                snap.ecc,
+                fnum(snap.a_alt, 2),
+                fnum(snap.ecc, 5),
                 if snap.captured { "已捕获 " } else { "" },
                 if snap.released { "已抛载" } else { "" },
             ))
@@ -1062,6 +1118,16 @@ impl App {
     fn draw_macro(&mut self, ui: &egui::Ui, rect: egui::Rect, s: &Snap) {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
+        if let Some(reason) = &self.sim.fault {
+            let band = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.bottom() - 22.0),
+                egui::vec2(rect.width(), 22.0),
+            );
+            p.rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(140, 30, 30, 230));
+            p.text(band.center(), egui::Align2::CENTER_CENTER,
+                   format!("系统失效：{reason}"), egui::FontId::monospace(11.0),
+                   egui::Color32::from_rgb(255, 220, 220));
+        }
 
         // 主键拖拽改视角：1 px = 0.5°，除了这两个数没有别的相机状态
         let resp = ui.interact(rect, ui.id().with("macro3d"), egui::Sense::drag());
@@ -1808,12 +1874,19 @@ fn main() -> eframe::Result<()> {
         load.seq_n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 10);
         load.auto = false;
     }
+    // `--until <s>`：跑到指定仿真时刻就停（headless 对比用）
+    let until = args
+        .iter()
+        .position(|a| a == "--until")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<f64>().ok());
     let selftest = args.iter().position(|a| a == "--selftest");
     if let Some(i) = selftest {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let ctx = egui::Context::default();
         let font = install_cjk_font(&ctx);
         let mut app = App::new_dummy(oop, bare, load);
+        app.until = until;
         // 中文字形是否真的进来：'中' 的宽度应接近整字宽（全角），而不是回退豆腐块的窄框。
         // egui 要跑过一帧才建立字体表，所以先空转一帧再查询。
         let _ = ctx.run(egui::RawInput::default(), |_| {});
@@ -1828,6 +1901,11 @@ fn main() -> eframe::Result<()> {
             OOP_EXAG
         );
         for _ in 0..n {
+            if let Some(u) = until {
+                if app.sim.t >= u {
+                    break;
+                }
+            }
             app.tick();
             // PANELSCREEN=WxH：用合成屏幕尺寸跑（布局自检不受显示器实际分辨率限制）
             let mut raw = egui::RawInput::default();
@@ -1860,9 +1938,14 @@ fn main() -> eframe::Result<()> {
             println!("面板: {:?} 重叠对数={bad}", &app.last_rects);
         }
         let s = app.sim.snap();
+        // 数值一律过一遍"有限性"检查：塌陷时显示 — 而不是 NaN/天文数字
+        let fnum = |v: f64, prec: usize| -> String {
+            if v.is_finite() { format!("{v:.prec$}") } else { "—".to_string() }
+        };
+        let th = if (s.t_hub / 1e3).is_finite() { fnum(s.t_hub / 1e3, 1) } else { "—".to_string() };
         println!(
-            "selftest: {} 帧, t = {:.1} s, T_hub = {:.1} kN, a = {:.2} km, e = {:.5}, 载荷 {:.0} kg, 捕获={} 抛载={}",
-            n, s.t, s.t_hub / 1e3, s.a_alt, s.ecc, s.payload, s.captured, s.released
+            "selftest: {} 帧, t = {:.1} s, T_hub = {} kN, a = {} km, e = {}, 载荷 {:.0} kg, 捕获={} 抛载={}",
+            n, s.t, th, fnum(s.a_alt, 2), fnum(s.ecc, 5), s.payload, s.captured, s.released
         );
         // 面外自由度必须真的动起来：只打印不算验收
         println!(
@@ -1892,6 +1975,11 @@ fn main() -> eframe::Result<()> {
             app.sim.spec.peaks_out[1].0,
             app.sim.spec.amp_out,
         );
+        if let Some(reason) = &app.sim.fault {
+            println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
+            eprintln!("FAIL: 系统失效：{reason}");
+            std::process::exit(1);
+        }
         if (oop || bare) && app.sim.max_abs_z == 0.0 {
             eprintln!("FAIL: --oop 场景的 max|z| = 0 —— 面外自由度没有接进来");
             std::process::exit(1);
@@ -1933,6 +2021,7 @@ fn main() -> eframe::Result<()> {
     }
     eframe::run_native("Skyhook 3D", options, Box::new(move |cc| {
         let mut app = App::new(cc, Mode::Short, oop, bare, load);
+        app.until = until;
         if let Some((y, p)) = cam_arg {
             app.yaw = y.to_radians();
             app.pitch = p.to_radians();
@@ -1970,6 +2059,7 @@ impl App {
             reserved_bottom: 0.0,
             panel_pos: [None; 4],
             load,
+            until: None,
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
