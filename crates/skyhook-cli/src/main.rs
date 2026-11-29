@@ -3608,8 +3608,98 @@ const CAMPAIGN_CYCLES: usize = 20;
 const CAMPAIGN_DT: f64 = 0.01;
 /// 一圈 = 2π/ω = 418.9 s：`--campaign` 的通过量用这个数（mass × 86400/419）
 const CAMPAIGN_TURN_S: f64 = 419.0;
-/// 抓取速度误差 (m/s)：与 2 t 基准场景的 (-40, +30) 完全相同（|dv| = 50 m/s）
+/// 抓取速度误差 (m/s)：与 2 t 基准场景的 (-40, +30) 完全相同（|dv| = 50 m/s）。
+/// `--grapple-dv` 只缩放它的**模长**，方向不变（默认 50 ⇒ 逐位等于这个常量）。
 const CAMPAIGN_CAPTURE_DV: Vec3 = Vec3::xy(-40.0, 30.0);
+/// 抓取误差的默认模长 (m/s)：`CAMPAIGN_CAPTURE_DV.norm()` 就是它
+const CAMPAIGN_GRAPPLE_DV: f64 = 50.0;
+
+/// `--grapple-dv <m/s>`：抓取速度误差的模长。默认 50 → 与历史 `(-40, +30)` 逐位相同。
+///
+/// 它只管**抓取机构**那一下：载荷被逮住时相对末端的残差。它和"升降载荷本身要付的动量"
+/// （`2·ω·L/M` = 0.032 m/s per kg）是两笔完全不同的账 —— 这个开关就是用来把两笔分开的。
+fn grapple_dv() -> f64 {
+    let g = oop_arg("--grapple-dv", CAMPAIGN_GRAPPLE_DV);
+    if !(g.is_finite() && g >= 0.0) {
+        eprintln!("警告: --grapple-dv {g} 不是非负数，按默认 {CAMPAIGN_GRAPPLE_DV} m/s 处理");
+        return CAMPAIGN_GRAPPLE_DV;
+    }
+    g
+}
+
+/// 抓取 dv 向量：方向固定 `(-40, +30)`，模长由 `--grapple-dv` 给。
+/// `g = 50` 时缩放因子逐位是 1.0 ⇒ 向量逐位等于 `CAMPAIGN_CAPTURE_DV`。
+fn capture_dv() -> Vec3 {
+    let k = grapple_dv() / CAMPAIGN_GRAPPLE_DV;
+    Vec3::xy(CAMPAIGN_CAPTURE_DV.x * k, CAMPAIGN_CAPTURE_DV.y * k)
+}
+
+/// `--campaign-exchange <r>`：每圈**入站:出站质量比** `r = m_in/m_out`。默认 0 = 老的单向战役。
+fn exchange_ratio() -> f64 {
+    let r = oop_arg("--campaign-exchange", 0.0);
+    if !(r.is_finite() && r >= 0.0) {
+        eprintln!("警告: --campaign-exchange {r} 不是非负数，按 0（单向）处理");
+        return 0.0;
+    }
+    r
+}
+
+/// 入站载荷在末端处的**相对速度**：载荷在末端当前半径上做**圆轨道、顺行切向**飞行。
+///
+/// 为什么是这条轨道（而不是随便给个速度）：末端在 tip-down 时位于整条系绳的最低点
+/// （质心下方 80 km），它的合速度 = `v_cm − ω·L_tip`（自转把末端拖慢了）。同一高度上的
+/// 圆轨道速度是 `sqrt(μ/r_tip)`，比末端快 `ω·L_tip` 量级（520 km 标称：7649 vs 6405 =
+/// **1244 m/s**，其中 1200 m/s 就是 ωL）。所以"入站载荷来自更低的轨道"这句话在这套几何里
+/// 的含义是确定的：**它就是在末端所在高度上圆轨道飞行的载荷**，末端转下来和它相遇。
+/// 不需要虚构任何转移轨道：这条圆轨道本身就是一个合法状态（载荷可以是上一部天钩/上面级
+/// 送进 440 km 圆轨道的）。相对速度 = `v_circ(r_tip)·t̂ − v_tip`，全部从当前状态算出来。
+///
+/// `t̂ = ẑ × r̂` 是顺行切向（赤道面顺行轨道：r̂ = x̂ 时 t̂ = ŷ）。
+fn inbound_dv(sim: &Skyhook) -> Vec3 {
+    let tip = sim.rel_pos.len() - 1;
+    let r = sim.origin.add(sim.rel_pos[tip]);
+    let rn = r.norm();
+    let rhat = r.scale(1.0 / rn);
+    let that = Vec3::new(0.0, 0.0, 1.0).cross(rhat);
+    rhat.scale(0.0).add(that.scale((MU / rn).sqrt())).sub(sim.vel[tip])
+}
+
+/// 一圈的"装货"序列（tip-down 时调用**一次**，只抓一次）：
+///   * `r = 0`（老的单向战役）：出站载荷 `m_out` 以**抓取误差** `capture_dv()` 被捕获
+///     ⇒ 与历史 `--campaign` 逐位相同；
+///   * `r > 0`（交换）：入站载荷 `m_in = r·m_out` 以**真实到达速度** `inbound_dv()` 被捕获；
+///     若 `m_in > m_out`，多出来的 `(m_in − m_out)` 立刻在原地放回低轨（零相对速度）——
+///     那就是"送去低轨的下行货"，在 tip-down 就地交付；若 `r < 1`，不足的那部分
+///     `(m_out − m_in)` 按抓取误差补挂上来（保持质量守恒）。
+///     被捕获的 `m_out` 随后被带到 tip-up 抛出。
+///
+/// **关键**：一趟只有一次底部捕获。入站在 r = 1 时**就是**出站的那件货（抓上来、送到高处），
+/// 不是"又抓一件"—— 早先版本在 r = 1 时抓了 2m 只放回 m，末端质量会每圈涨 m。
+/// 返回被末端质量保底钳住的次数。
+fn exchange_catch(sim: &mut Skyhook, m_out: f64, ratio: f64) -> usize {
+    let mut clamped = 0usize;
+    if ratio > 0.0 {
+        let m_in = ratio * m_out;
+        let dv = inbound_dv(sim);
+        sim.capture_payload(m_in, dv);
+        sim.compute_accelerations();
+        if m_in > m_out {
+            let drop = m_in - m_out;
+            let got = sim.release_payload(drop, Vec3::default());
+            if got < drop {
+                clamped += 1;
+            }
+            sim.compute_accelerations();
+        } else if m_in < m_out {
+            sim.capture_payload(m_out - m_in, capture_dv());
+            sim.compute_accelerations();
+        }
+    } else {
+        sim.capture_payload(m_out, capture_dv());
+        sim.compute_accelerations();
+    }
+    clamped
+}
 /// 捕获后至少 10 s 才允许抛载（抑制同一次穿越的抖动，同 Lorentz-lib 的 LIB_REL_GUARD）
 const CAMPAIGN_REL_GUARD: usize = 1_000;
 /// tip-down 时末端比**质心**低多少 (m)：系绳 100 km，质心在主站上方 20 km ⇒ 末端在主站
@@ -3855,8 +3945,7 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
                 let (cmp, vcm, _, _) = sim.diagnostics();
                 a_pre = sma(cmp, vcm);
                 v_pre = vcm.norm();
-                sim.capture_payload(mass_kg, CAMPAIGN_CAPTURE_DV);
-                sim.compute_accelerations(); // 质量变了：立刻重算加速度，别让旧 acc 多推半步
+                clamped += exchange_catch(&mut sim, mass_kg, exchange_ratio());
                 waiting_release = true;
                 since_capture = 0;
                 cyc_hub_max = 0.0;
@@ -4355,8 +4444,7 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
         match st {
             St::Capture => {
                 if t >= next_capture_t && align < -0.999 {
-                    sim.capture_payload(mass_kg, CAMPAIGN_CAPTURE_DV);
-                    sim.compute_accelerations(); // 质量变了：立刻重算
+                    clamped += exchange_catch(&mut sim, mass_kg, exchange_ratio());
                     captures.push(t);
                     st = St::Release;
                     since_capture = 0;
