@@ -94,17 +94,50 @@ skyhook-sim/
 ## 3. 快速上手与验证步骤
 
 ### 运行仿真
-```bash
-cargo run --release            # 短跑 300 s，约 1 s（workspace 根目录直接可跑）
-cargo run --release -- --long       # 长跑 25000 s（约 4.4 圈），约 0.4 s，遥测每 10 s 一行
-cargo run --release -- --rendezvous # 交会战役：相位控制 OFF/ON 两组，约 0.25 s
-```
-运行完成后，当前目录会生成三个遥测文件（列：`t,t_hub_kn,t_tip_kn,l0_m,cm_alt_km,energy_gj,slack,hub_thrust_n,a_alt_km,ecc`，长跑文件名带 `_long` 后缀）：
-* `telemetry_baseline.csv`（无控制基线）
-* `telemetry_spinal.csv`（开启脊髓层绞盘无源阻尼）
-* `telemetry_full.csv`（开启脊髓层 + 大脑层轨道维持）
 
-捕获事件固定在设计相位：系绳绕质心转过 $\pi$、绳尖指向地球时（$t = \pi/\omega \approx 209.4\ \text{s}$），投入 2 t 载荷、速度误差 50 m/s。
+依赖：Rust（stable）。所有命令在 workspace 根目录跑。
+
+```bash
+cargo run --release                      # 短跑 300 s：平衡态 → 捕获 → 三层控制
+cargo run --release -- --long            # 长跑 25 ks：捕获 + tip-up 抛载 + 圆化
+cargo run --release -- --rendezvous      # 交会九点扫描（全部捕获，脱靶 0.000 m）
+cargo run --release -- --out-of-plane    # 面外模态：裸系绳 177.9 s，标度指数 −1.0030
+cargo run --release -- --lorentz         # 电动力系绳：能量恒等式闭合到 3.5e-7
+cargo run --release -- --campaign-duty   # **运营节拍**：吞吐受补能限制（重点看这个）
+cargo run --release -- --campaign-exchange 2   # 双向货流：代价降到 1/5
+```
+
+### 运营相关的几条命令（这一层最容易误读）
+
+```bash
+# 节拍由补能恢复决定，不是自转周期：500 N 下 250 kg 要 11837 s，不是 419 s
+cargo run --release -- --campaign-duty --thrust 500
+
+# 单向 vs 闭环：每圈 Δv 从 7.077 降到 0.552 m/s（1:0 → 2:1）
+cargo run --release -- --campaign-duty --campaign-exchange 2 --inbound-dv 1244
+
+# 抓取冲击：峰值张力是阈值型，拐点在 600→300 m/s；300 m/s 下 2 t/件可行
+cargo run --release -- --campaign-duty --campaign-exchange 2 --inbound-dv 300 --campaign-masses 2000
+
+# 补能是"增益受限"不是"推力受限"：把上限提到 100 kN 结果不变
+cargo run --release -- --campaign-duty --thrust 100000 --campaign-masses 250
+```
+
+桌面端（原生，开发用）：`cargo run -p skyhook-desktop --release`。
+勾 `运营节拍` 就能看实时节拍与 `运营 a` 锯齿；勾 `面外初始扰动` 看 3D 模态。
+
+### 验收与回归
+
+```bash
+python3 scripts/check_short.py          # 21 条
+python3 scripts/check_long.py           # 17 条
+python3 scripts/check_rendezvous.py     # 63 条：九点 + 无副作用
+python3 scripts/check_out_of_plane.py   # 5 条：标度指数与面外不退化
+python3 scripts/check_lorentz.py        # 15 条：能量恒等式与电流反号
+python3 scripts/check_campaign.py       # 107 条：战役 + 运营节拍 + 双向账
+python3 scripts/check_drag.py           # 13 条：阻力模型 vs RFC 的 0.013 N
+python3 scripts/check_regression.py     # 冻结的 2D 基线（拖动任何物理都会报）
+```
 
 ### 应该看到的数字（回归基线）
 | 量 | 基线 | 脊髓开 | 说明 |
