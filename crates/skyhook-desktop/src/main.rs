@@ -779,6 +779,8 @@ struct App {
     settle: u32,
     /// 本次重摆是否已经清过 egui 的窗口记忆
     areas_reset: bool,
+    /// 上一帧实测的两行控制栏宽度（点）：自检打印它，用来证明窄窗口下不会被右边缘切掉
+    bar_w: [f32; 2],
 }
 
 impl App {
@@ -820,6 +822,7 @@ impl App {
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
             areas_reset: false,
+            bar_w: [0.0; 2],
         }
     }
 
@@ -853,7 +856,9 @@ impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let snap = self.sim.snap();
 
-        ui.horizontal(|ui| {
+        // 控制栏分两行：一行放"运行 / 操作"（每帧都在点），一行放"状态 / 控制 / 实验 / 视图"。
+        // 挤在一行时最后几个控件会被窗口右边缘切掉（窄窗口下 100% 发生），两行都留得住。
+        let row1 = ui.horizontal(|ui| {
             if ui.button(if self.paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
                 self.paused = !self.paused;
             }
@@ -861,6 +866,11 @@ impl App {
             for x in [1.0, 5.0, 20.0] {
                 ui.selectable_value(&mut self.speed, x, format!("{x:.0}×"));
             }
+            if ui.button("重置").clicked() {
+                self.sim.reset();
+                self.hist.clear();
+            }
+            ui.separator();
             if ui.button("立即捕获").clicked() {
                 let m = self.load.mass;
                 self.sim.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
@@ -868,14 +878,14 @@ impl App {
                 self.sim.payload += m;
                 self.flash_t = self.sim.t;
             }
-            if ui.button("抛载（按抛载质量）").clicked() {
+            if ui.button("抛载").on_hover_text("按「抛载」质量抛掉末端载荷（无分离残差）").clicked() {
                 let m = self.load.rel_mass.min(self.sim.sk.mass[NODES - 1] - 1.0);
                 self.sim.sk.release_payload(m, Vec3::default()); // 无分离残差 = 旧行为
                 self.sim.released = true;
                 self.sim.payload = (self.sim.payload - m).max(0.0);
                 self.flash_t = self.sim.t;
             }
-            // 负载组：质量、捕获法向误差、抛载质量、自动捕获、初始带载
+            // 负载组：质量、捕获法向误差、抛载质量（自动/初始带载在第二行）
             ui.separator();
             ui.label("负载");
             ui.add(egui::DragValue::new(&mut self.load.mass).speed(50.0).range(0.0..=5000.0)
@@ -885,6 +895,21 @@ impl App {
                 .on_hover_text("捕获速度误差的法向（z）分量，对应 CLI 的 --capture-dz。默认 0 与旧行为逐位一致。");
             ui.add(egui::DragValue::new(&mut self.load.rel_mass).speed(50.0).range(0.0..=5000.0)
                 .prefix("抛载 ").suffix(" kg"));
+            ui.separator();
+            let mut mode = self.sim.mode;
+            for m in [Mode::Short, Mode::Long] {
+                ui.selectable_value(&mut mode, m, m.label());
+            }
+            if mode != self.sim.mode {
+                self.sim.mode = mode;
+                self.sim.reset();
+                self.hist.clear();
+            }
+        })
+        .response
+        .rect
+        .width();
+        let row2 = ui.horizontal(|ui| {
             ui.checkbox(&mut self.load.auto, "自动捕获")
                 .on_hover_text("到 t = 209.4 s 自动捕获一次（--bare 预设会关掉它，之后可以再打开）");
             let seq_box = ui.checkbox(&mut self.load.seq, "周期作业（捕获 → 抛载）")
@@ -913,60 +938,50 @@ impl App {
             ui.checkbox(&mut self.sim.ctrl.enable_spinal, "脊髓");
             ui.checkbox(&mut self.sim.ctrl.enable_cerebellum, "小脑");
             ui.checkbox(&mut self.sim.ctrl.enable_brain, "大脑");
+            ui.separator();
             // 面外场景（RFC-0002 §3 Phase B）：勾上 = 重置到 t = 0 并打一个法向速度冲量
             let mut oop = self.sim.oop;
-            let oop_box = ui.checkbox(&mut oop, "面外初始扰动（1 m/s）").on_hover_text("在 t=0 给末端一个沿轨道面法向的 1 m/s 速度冲量，主站反向补偿，总动量为零、质心轨道不动。不勾时平面平衡解使 z 恒为 0（不是“三维没开”）。");
+            let oop_box = ui.checkbox(&mut oop, "面外初始扰动").on_hover_text("面外初始扰动（1 m/s）：在 t=0 给末端一个沿轨道面法向的 1 m/s 速度冲量，主站反向补偿，总动量为零、质心轨道不动。不勾时平面平衡解使 z 恒为 0（不是“三维没开”）。");
             if oop_box.changed() {
                 self.sim.set_oop(oop);
                 self.hist.clear();
             }
             // 裸系绳 = Phase B 的原配置：不捕获载荷、控制器全关（频谱里应看到 89 s 的模态）
             let mut bare = self.sim.bare;
-            let bare_box = ui.checkbox(&mut bare, "空载无控（Phase B 场景）").on_hover_text("关掉自动捕获与三层控制器，得到 CLI --out-of-plane 测量的同一套裸系绳配置，用于对照模态频率。");
+            let bare_box = ui.checkbox(&mut bare, "空载无控").on_hover_text("Phase B 场景：关掉自动捕获与三层控制器，得到 CLI --out-of-plane 测量的同一套裸系绳配置，用于对照模态频率。");
             if bare_box.changed() {
                 self.sim.set_bare(bare);
                 self.hist.clear();
             }
-            if ui.button("重置").clicked() {
-                self.sim.reset();
-                self.hist.clear();
-            }
-            ui.separator();
-            let mut mode = self.sim.mode;
-            for m in [Mode::Short, Mode::Long] {
-                ui.selectable_value(&mut mode, m, m.label());
-            }
-            if mode != self.sim.mode {
-                self.sim.mode = mode;
-                self.sim.reset();
-                self.hist.clear();
-            }
             ui.separator();
             // 关掉的示波器面板从这里重开（窗口右上角的 × 关掉它们）
-            ui.menu_button("视图", |ui| {
+            ui.menu_button("视图 ▾", |ui| {
                 ui.checkbox(&mut self.p_t_hub, "T_hub（主站张力）");
                 ui.checkbox(&mut self.p_l0, "L0（绞盘原长）");
                 ui.checkbox(&mut self.p_e, "e（偏心率）");
                 ui.checkbox(&mut self.p_spec, "频谱（flex_rms）");
-                ui.separator();
-                if ui.button("重置布局").clicked() {
-                    // 打开全部 + 强制回到默认平铺（找不到窗口时的逃生口）
-                    self.p_t_hub = true;
-                    self.p_l0 = true;
-                    self.p_e = true;
-                    self.p_spec = true;
-                    self.placed = [true; 4];
-                    self.settle = 150;
-                    self.areas_reset = false;
-                }
-                if ui.button("全部打开").clicked() {
-                    self.p_t_hub = true;
-                    self.p_l0 = true;
-                    self.p_e = true;
-                    self.p_spec = true;
-                }
             });
-        });
+            if ui.button("全部打开").clicked() {
+                self.p_t_hub = true;
+                self.p_l0 = true;
+                self.p_e = true;
+                self.p_spec = true;
+            }
+            if ui.button("重置布局").on_hover_text("打开全部面板并回到默认平铺（找不到窗口时的逃生口）").clicked() {
+                // 打开全部 + 强制回到默认平铺（找不到窗口时的逃生口）
+                self.p_t_hub = true;
+                self.p_l0 = true;
+                self.p_e = true;
+                self.p_spec = true;
+                self.placed = [true; 4];
+                self.settle = 150;
+                self.areas_reset = false;
+            }
+        })
+        .response
+        .rect
+        .width();
+        self.bar_w = [row1, row2];
 
         ui.separator();
         let fnum = |v: f64, prec: usize| -> String {
@@ -1483,12 +1498,15 @@ impl App {
         };
         // 轴标题 / 刻度数字都走这一个口子：先按对齐算出贴图框，再整体挪回面板内
         // （上一版标签直接落在画幅外面，被面板边缘连曲线一起切掉了）
-        let label = |pos: egui::Pos2, align: egui::Align2, txt: String| {
+        let mut used: Vec<egui::Rect> = Vec::new();
+        let mut label = |pos: egui::Pos2, align: egui::Align2, txt: String| {
             let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), label_col);
             let r = align.anchor_size(pos, gal.size());
             let dx = (rect.left() + 2.0 - r.min.x).max(0.0) - (r.max.x - (rect.right() - 2.0)).max(0.0);
             let dy = (rect.top() + 2.0 - r.min.y).max(0.0) - (r.max.y - (rect.bottom() - 2.0)).max(0.0);
-            p.galley(r.min + egui::vec2(dx, dy), gal, label_col);
+            let at = r.min + egui::vec2(dx, dy);
+            used.push(egui::Rect::from_min_size(at, gal.size()));
+            p.galley(at, gal, label_col);
         };
         // 三根轴：X 从 0 到弦长；Y / Z 对称到 ±名义幅（± 两端的数字才都在画幅里）
         let x_end = to_px(chord, 0.0, 0.0);
@@ -1505,11 +1523,17 @@ impl App {
         // 数字挂到轴的"画外"那一侧：X 在下右、Y 在下左、Z 在右侧
         let nx = egui::vec2(-xd.y, xd.x);
         let ny = egui::vec2(yd.y, -yd.x);
+        // 画幅太窄（三视口并排 + 窗口窄时每块只有 ~310 px）就只保留轴标题和 X 的两端：
+        // 中间那些数字彼此压住，比没有更糟。判据是画幅的像素宽度（只跟窗口宽度有关，不随数据跳）。
+        let roomy = bb.width() as f32 * scale as f32 >= 240.0;
         // X：0 / 25 / 50 / 75 / 100 km —— 位置是弦的四等分，数字是真实千米数。
         // 填充带（弦↔系绳）整个落在弦的一侧，数字必须绕到带子的**另一侧**才不会被埋进去：
         // 偏移量 = 该处带子宽度 + 10 px，方向按偏离的符号定。
         let dir = if nodes[NODES / 2].1 < 0.0 { 1.0f32 } else { -1.0f32 };
         for k in 0..=4 {
+            if !roomy && k != 0 && k != 4 {
+                continue; // 窄画幅只标 0 与 100 km
+            }
             let f = k as f64 / 4.0;
             let at = origin + (x_end - origin) * f as f32;
             tick(at, xd);
@@ -1521,25 +1545,27 @@ impl App {
             let align = if dir > 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_BOTTOM };
             label(at + nx * (off * dir), align, format!("{:.0} km", chord * f / 1e3));
         }
-        // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）
-        for v in [100.0f64, -100.0] {
-            let at = to_px(0.0, v, 0.0);
-            tick(at, yd);
-            label(
-                at + ny * 14.0,
-                egui::Align2::RIGHT_CENTER,
-                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
-            );
-        }
-        // Z：±30 m
-        for v in [30.0f64, -30.0] {
-            let at = to_px(0.0, 0.0, v);
-            tick(at, zd);
-            label(
-                at + egui::vec2(7.0, 0.0),
-                egui::Align2::LEFT_CENTER,
-                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
-            );
+        if roomy {
+            // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）
+            for v in [100.0f64, -100.0] {
+                let at = to_px(0.0, v, 0.0);
+                tick(at, yd);
+                label(
+                    at + ny * 14.0,
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+                );
+            }
+            // Z：±30 m
+            for v in [30.0f64, -30.0] {
+                let at = to_px(0.0, 0.0, v);
+                tick(at, zd);
+                label(
+                    at + egui::vec2(7.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+                );
+            }
         }
         // 三根轴共用同一个原点 ⇒ 0 只标一次（Y、Z 的 0 就是那个原点）
         // 轴标题：夸张因子只写在标题里，刻度数字一律是真实值
@@ -1629,11 +1655,17 @@ impl App {
         for (_, a, b, i) in &segs {
             p.line_segment([*a, *b], egui::Stroke::new(2.0_f32, color_of(*i)));
         }
-        // 每两段标一次 kN（真实张力，不是像素）
+        // 每两段标一次 kN（真实张力，不是像素）。会和轴标题/刻度数字压在一起的那些就不画：
+        // 窄窗口下画幅只有 ~150 px，宁可少几个数字，也不要糊成一团。
         for i in (0..SEGS).step_by(2) {
-            p.text(poly[i] + (poly[i + 1] - poly[i]) * 0.5 + egui::vec2(0.0, -6.0), egui::Align2::CENTER_BOTTOM,
-                   format!("{:.0}", s.ten[i] / 1e3),
-                   egui::FontId::monospace(10.0), egui::Color32::from_rgb(190, 210, 230));
+            let txt = format!("{:.0}", s.ten[i] / 1e3);
+            let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), egui::Color32::from_rgb(190, 210, 230));
+            let at = poly[i] + (poly[i + 1] - poly[i]) * 0.5 + egui::vec2(0.0, -6.0);
+            let r = egui::Align2::CENTER_BOTTOM.anchor_size(at, gal.size());
+            if used.iter().any(|u: &egui::Rect| u.expand(1.0).intersects(r)) {
+                continue;
+            }
+            p.galley(r.min, gal, egui::Color32::from_rgb(190, 210, 230));
         }
         p.circle_filled(origin, 4.0, egui::Color32::from_rgb(255, 220, 90));
         p.circle_filled(poly[NODES - 1], 3.5, egui::Color32::from_rgb(90, 220, 140));
@@ -2168,6 +2200,17 @@ fn main() -> eframe::Result<()> {
             }
             println!("面板: {:?} 重叠对数={bad}", &app.last_rects);
         }
+        // 控制栏两行的实测宽度 vs 窗口可用宽度：窄窗口（963 逻辑点）下也必须是"装得下"
+        let scr = ctx.screen_rect();
+        println!(
+            "控制栏: 行1 {:.0} px · 行2 {:.0} px（窗口 {:.0}×{:.0}，可用宽 {:.0} px，两行都不溢出={}）",
+            app.bar_w[0],
+            app.bar_w[1],
+            scr.width(),
+            scr.height(),
+            scr.width() - 16.0,
+            app.bar_w[0] <= scr.width() - 16.0 && app.bar_w[1] <= scr.width() - 16.0
+        );
         let s = app.sim.snap();
         // 数值一律过一遍"有限性"检查：塌陷时显示 — 而不是 NaN/天文数字
         let fnum = |v: f64, prec: usize| -> String {
@@ -2297,6 +2340,7 @@ impl App {
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
             areas_reset: false,
+            bar_w: [0.0; 2],
         }
     }
 }
