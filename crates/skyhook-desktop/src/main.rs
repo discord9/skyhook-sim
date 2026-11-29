@@ -1264,15 +1264,50 @@ impl App {
             self.pitch = (self.pitch + d.y as f64 * 0.0087).clamp(-1.55, 1.55);
         }
 
-        // 现有比例尺：地球占视口高度 42%，地心 = 视口中心。地球是球，正交投影后
-        // 永远是"圆心在地心投影处"的圆，所以直接画圆；轨道与系绳才是投影折线。
+        // 比例尺：按**画幅短边**定，并且把整幅画面（地球 + 轨道环 + 系绳）一起装进面板。
+        // 旧版只看高度（0.42·H）⇒ 窄视口里地球横向溢出、被面板边缘切掉。
+        // 相机约束不变：轨道环的竖直半轴 = hub_r·cos(pitch)，默认 pitch = 15° 时是 1.045·R_EARTH，
+        // 仍大于地球半径 ⇒ 环整圈都在球外（pitch > 22.4° 才会插进地球，那是真实遮挡）。
+        // 视口很宽时球就停在短边给出的大小上、不再填满高度——宁可留白，不许裁切。
         let hub_r = R_EARTH + 520e3;
-        let scale = rect.height() as f64 * 0.42 / hub_r;
-        let c = rect.center();
+        let steps = 240usize;
+        // 先在 scale = 1（单位 = 米）下量出"轨道环 + 系绳"相对地心投影的包围盒
+        let mut bb = egui::Rect::NOTHING;
+        for k in 0..=steps {
+            let a = std::f64::consts::TAU * k as f64 / steps as f64;
+            let r = Vec3::xy(hub_r * a.cos(), hub_r * a.sin());
+            bb.extend_with(self.project(r, 1.0, egui::Pos2::ZERO, 0.0));
+        }
+        for i in 0..NODES {
+            let r = Vec3::new(
+                s.origin.x + s.pos[i].0,
+                s.origin.y + s.pos[i].1,
+                s.origin.z + s.z[i],
+            );
+            bb.extend_with(self.project(r, 1.0, egui::Pos2::ZERO, OOP_EXAG));
+        }
+        // 左边/右边/下边各留 18 px（末端 100 km 会被撑到 MIN_TETHER_PX，这点余量够），
+        // 顶上多留一点给左上角两行读数。
+        let avail = egui::Rect::from_min_max(
+            rect.min + egui::vec2(18.0, 40.0),
+            rect.max - egui::vec2(18.0, 18.0),
+        );
+        let scale = (avail.width().max(1.0) as f64 / bb.width().max(1.0) as f64)
+            .min(avail.height().max(1.0) as f64 / bb.height().max(1.0) as f64);
+        // bb 是在 scale = 1 下量的（米），换成像素后把包围盒中心对到可用区中心
+        let c = avail.center() - bb.center().to_vec2() * scale as f32;
         let earth_r = (R_EARTH * scale) as f32;
 
+        // 文本一律夹进面板：末端在主站外侧时，标签很容易顶到面板边缘被切掉
+        let text_in = |pos: egui::Pos2, align: egui::Align2, txt: String, font: egui::FontId, col: egui::Color32| {
+            let gal = p.layout_no_wrap(txt, font, col);
+            let r = align.anchor_size(pos, gal.size());
+            let dx = (rect.left() + 2.0 - r.min.x).max(0.0) - (r.max.x - (rect.right() - 2.0)).max(0.0);
+            let dy = (rect.top() + 2.0 - r.min.y).max(0.0) - (r.max.y - (rect.bottom() - 2.0)).max(0.0);
+            p.galley(r.min + egui::vec2(dx, dy), gal, col);
+        };
+
         // 轨道采样：240 段虚线，逐点记深度符号（depth > 0 = 在地球后面）
-        let steps = 240usize;
         let samples: Vec<(egui::Pos2, bool)> = (0..=steps)
             .map(|k| {
                 let a = std::f64::consts::TAU * k as f64 / steps as f64;
@@ -1355,8 +1390,8 @@ impl App {
         }
         let tip = pts[NODES - 1];
         if !hid[NODES - 1] {
-            p.text(tip + egui::vec2(6.0, -3.0), egui::Align2::LEFT_BOTTOM, "系绳 100 km",
-                   egui::FontId::proportional(10.0), egui::Color32::from_rgb(200, 190, 120));
+            text_in(tip + egui::vec2(6.0, -3.0), egui::Align2::LEFT_BOTTOM, "系绳 100 km".to_string(),
+                    egui::FontId::proportional(10.0), egui::Color32::from_rgb(200, 190, 120));
             p.circle_filled(tip, 2.5, egui::Color32::from_rgb(90, 220, 140));
         }
         if !hid[0] {
@@ -1370,9 +1405,9 @@ impl App {
                     egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 160, 60)),
                 ));
                 // 标签放在箭头**下方**居中：箭头右侧正是系绳/末端的方位，压上去会看不清
-                p.text(start + egui::vec2(len * 0.5, 16.0), egui::Align2::CENTER_TOP,
-                       format!("F {:.0} N", s.thrust),
-                       egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
+                text_in(start + egui::vec2(len * 0.5, 16.0), egui::Align2::CENTER_TOP,
+                        format!("F {:.0} N", s.thrust),
+                        egui::FontId::monospace(11.0), egui::Color32::from_rgb(255, 180, 90));
             }
         }
         p.text(rect.left_top() + egui::vec2(8.0, 6.0), egui::Align2::LEFT_TOP,
@@ -1499,14 +1534,20 @@ impl App {
         // 轴标题 / 刻度数字都走这一个口子：先按对齐算出贴图框，再整体挪回面板内
         // （上一版标签直接落在画幅外面，被面板边缘连曲线一起切掉了）
         let mut used: Vec<egui::Rect> = Vec::new();
-        let mut label = |pos: egui::Pos2, align: egui::Align2, txt: String| {
+        // 返回 false = 已被先画的标签占了位置（这种就不画，宁可少一个数字也不叠字）
+        let mut label = |pos: egui::Pos2, align: egui::Align2, txt: String| -> bool {
             let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), label_col);
             let r = align.anchor_size(pos, gal.size());
             let dx = (rect.left() + 2.0 - r.min.x).max(0.0) - (r.max.x - (rect.right() - 2.0)).max(0.0);
             let dy = (rect.top() + 2.0 - r.min.y).max(0.0) - (r.max.y - (rect.bottom() - 2.0)).max(0.0);
             let at = r.min + egui::vec2(dx, dy);
-            used.push(egui::Rect::from_min_size(at, gal.size()));
+            let box_ = egui::Rect::from_min_size(at, gal.size());
+            if used.iter().any(|u| u.expand(1.5).intersects(box_)) {
+                return false;
+            }
+            used.push(box_);
             p.galley(at, gal, label_col);
+            true
         };
         // 三根轴：X 从 0 到弦长；Y / Z 对称到 ±名义幅（± 两端的数字才都在画幅里）
         let x_end = to_px(chord, 0.0, 0.0);
@@ -1523,14 +1564,49 @@ impl App {
         // 数字挂到轴的"画外"那一侧：X 在下右、Y 在下左、Z 在右侧
         let nx = egui::vec2(-xd.y, xd.x);
         let ny = egui::vec2(yd.y, -yd.x);
-        // 画幅太窄（三视口并排 + 窗口窄时每块只有 ~310 px）就只保留轴标题和 X 的两端：
-        // 中间那些数字彼此压住，比没有更糟。判据是画幅的像素宽度（只跟窗口宽度有关，不随数据跳）。
+        // 画幅太窄（三视口并排 + 窗口窄时每块只有 ~310 px）时的取舍顺序，按重要性从高到低：
+        //   轴标题 → Z 的 ±30 m（面外才是这个视口存在的理由）→ X 的两端 → Y 的 ±100 m
+        //   → X 的中间刻度（画幅够宽才画）。宁可少几个数字，也不叠字、也不让 Z 消失。
+        // 判据是画幅的像素宽度（只跟窗口宽度有关，不随数据跳）。
         let roomy = bb.width() as f32 * scale as f32 >= 240.0;
+        // 三根轴共用同一个原点 ⇒ 0 只标一次（Y、Z 的 0 就是那个原点）
+        // 轴标题：夸张因子只写在标题里，刻度数字一律是真实值
+        label(
+            x_end + xd * 9.0,
+            egui::Align2::LEFT_TOP,
+            format!("X 弦 {:.0} km（真实）", chord / 1e3),
+        );
+        label(
+            y_end + yd * 7.0,
+            egui::Align2::LEFT_BOTTOM,
+            // 窄画幅用短标题：全称"Y 面内弯曲 ×300"正好盖住 +Z 半轴上的 "+30 m"（那是这个视口的重点）
+            if roomy {
+                format!("Y 面内弯曲 ×{:.0}", Y_EXAG)
+            } else {
+                format!("Y ×{:.0}", Y_EXAG)
+            },
+        );
+        label(
+            z_end + zd * 7.0,
+            egui::Align2::CENTER_BOTTOM,
+            format!("Z 面外 ×{:.0}", Z_EXAG),
+        );
+        // Z：±30 m —— 永远画（窄画幅下也不许丢）
+        for v in [30.0f64, -30.0] {
+            let at = to_px(0.0, 0.0, v);
+            tick(at, zd);
+            label(
+                at + egui::vec2(7.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+            );
+        }
         // X：0 / 25 / 50 / 75 / 100 km —— 位置是弦的四等分，数字是真实千米数。
         // 填充带（弦↔系绳）整个落在弦的一侧，数字必须绕到带子的**另一侧**才不会被埋进去：
         // 偏移量 = 该处带子宽度 + 10 px，方向按偏离的符号定。
+        // 两端（0 / 100 km）永远画，中间三个只在画幅够宽时画。
         let dir = if nodes[NODES / 2].1 < 0.0 { 1.0f32 } else { -1.0f32 };
-        for k in 0..=4 {
+        for k in [0usize, 4, 1, 2, 3] {
             if !roomy && k != 0 && k != 4 {
                 continue; // 窄画幅只标 0 与 100 km
             }
@@ -1545,45 +1621,16 @@ impl App {
             let align = if dir > 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_BOTTOM };
             label(at + nx * (off * dir), align, format!("{:.0} km", chord * f / 1e3));
         }
-        if roomy {
-            // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）
-            for v in [100.0f64, -100.0] {
-                let at = to_px(0.0, v, 0.0);
-                tick(at, yd);
-                label(
-                    at + ny * 14.0,
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
-                );
-            }
-            // Z：±30 m
-            for v in [30.0f64, -30.0] {
-                let at = to_px(0.0, 0.0, v);
-                tick(at, zd);
-                label(
-                    at + egui::vec2(7.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
-                );
-            }
+        // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）—— 排在 Z 和 X 端点之后，挤不下就让位
+        for v in [100.0f64, -100.0] {
+            let at = to_px(0.0, v, 0.0);
+            tick(at, yd);
+            label(
+                at + ny * 14.0,
+                egui::Align2::RIGHT_CENTER,
+                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+            );
         }
-        // 三根轴共用同一个原点 ⇒ 0 只标一次（Y、Z 的 0 就是那个原点）
-        // 轴标题：夸张因子只写在标题里，刻度数字一律是真实值
-        label(
-            x_end + xd * 9.0,
-            egui::Align2::LEFT_TOP,
-            format!("X 弦 {:.0} km（真实）", chord / 1e3),
-        );
-        label(
-            y_end + yd * 7.0,
-            egui::Align2::LEFT_BOTTOM,
-            format!("Y 面内弯曲 ×{:.0}", Y_EXAG),
-        );
-        label(
-            z_end + zd * 7.0,
-            egui::Align2::CENTER_BOTTOM,
-            format!("Z 面外 ×{:.0}", Z_EXAG),
-        );
 
         // ---- 两条阴影投影（x-y 平面、x-z 平面）：细而暗，压在填充带与茎下面
         let shadow = egui::Color32::from_rgb(56, 76, 100);
