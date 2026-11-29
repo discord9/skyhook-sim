@@ -3453,6 +3453,10 @@ fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
 // 的既有 500 N 限幅（这里**不改**任何控制参数）。抓取速度误差固定 (-40, +30) m/s（= 50 m/s，
 // 与 2 t 基准场景同一个数），唯一变量是每圈的载荷质量。每档跑 20 圈或到第一次失效为止。
 //
+// 注意"每圈一件"本身是一个**未经检验的假设**：抓到一件载荷要让主站电推把 Δv 补回来，节奏
+// 应该由**复原**决定。可持续节奏见 `--campaign-duty`（实验十），那里的实测节奏比这里的
+// 419 s/件慢一个数量级。
+//
 // 每圈的 `dv_required_ms` 走**动量/能量记账**，不是拿注入的 50 m/s 抓取误差当代理：
 // 记下每圈"捕获前"与"抛载后"质心的半长轴 a（活力公式，用质心位置/速度），
 // 把这一圈吃掉的 Δa 用圆轨道关系 dv = (v_cm/2)·|Δa/a| 折算成切向 Δv ——
@@ -3463,7 +3467,11 @@ fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
 //   数值失稳：出现 NaN/Inf，或任一节点 |v| > 100 km/s（历史崩溃量 = 95.2 km/s）
 //   张力超限：T_hub > 3 × t_nom（标称 227.4 kN -> 682 kN；1.58 倍是正常捕获冲击峰值）
 //   松弛超时：累计松弛 > 60 s（有一整段时间系绳完全不受拉，之后必有鞭抽）
-//   大气进入：**tip-down 时末端的近地点高度 < 120 km**（见下面这两行，判据就是它）
+//   设计余量不足：**tip-down 时末端的近地点高度 < `--campaign-gate`（默认 200 km）**。
+//                 这是设计约束：200 km 处整条系绳的阻力已经是 29 N、120 km 处 3.8 kN
+//                 （`--drag-probe`），真实天钩必须把末端压在 200 km 以上留出余量。
+//   末端进大气：  同一条边界的**硬底线 120 km**（`--campaign-gate` 设到 120 以下时才可能触发，
+//                 或者一步跨过去）：到那里已经不是"余量"，是末端在稠密大气里。
 //
 // 为什么判据是"末端"而不是"质心半长轴"：系绳 100 km、质心在主站上方 20 km，所以 tip-down
 // 时末端在质心下方 **80 km**，而质心的近地点比半长轴还要低 `e·a`。旧判据 `a < 350 km` 与
@@ -3488,9 +3496,22 @@ const CAMPAIGN_REL_GUARD: usize = 1_000;
 /// tip-down 时末端比**质心**低多少 (m)：系绳 100 km，质心在主站上方 20 km ⇒ 末端在主站
 /// 下方 80 km，而主站在质心下方 20 km ⇒ 末端距质心 80 km。
 const CAMPAIGN_TIP_DROP: f64 = 80_000.0;
-/// 大气进入判据：tip-down 时末端的**近地点高度** (km)。120 km 是气动加热/原子氧开始
-/// 毁伤系绳的高度（也是本密度表 5.6e-7 kg/m³ 那一档的量级）。
+/// **硬底线** (km)：tip-down 时末端的近地点高度低于它 = 末端真的进了稠密大气
+/// （本密度表 5.6e-7 kg/m³ 那一档）。它是分类用的底线，不是设计目标。
 const CAMPAIGN_ENTRY_KM: f64 = 120.0;
+/// **设计门限** (km) 的默认值：`--campaign-gate`。200 km 处整条系绳的阻力 29 N、120 km 处
+/// 3.8 kN（`--drag-probe` 量的）—— 真实天钩不能贴着 120 km 飞，要把末端留在 200 km 以上。
+const CAMPAIGN_GATE_KM: f64 = 200.0;
+
+// ---- 占空比模式 (`--campaign-duty`) 的默认参数
+/// 每档送几件载荷：只用来量"平均节奏"，跑满 20 件是把同一个数重复 4 遍（每件要等复原，
+/// 一件几 ks，20 件就是几十万步 × 20）
+const DUTY_PAYLOADS: usize = 6;
+/// `--recover-km` 默认值 (km)：质心半长轴恢复到这个带宽内才允许抓下一件
+const DUTY_RECOVER_KM: f64 = 1.0;
+/// `--max-wait` 默认值 (s)：等这么久还没恢复 ⇒ 这一档的失效模式就是"复原超时"
+/// （增推跟不上；这正是题目要回答的"受限于什么"）
+const DUTY_MAX_WAIT_S: f64 = 20_000.0;
 /// 张力超限判据：`T_hub / t_nom`
 const CAMPAIGN_TENSION_RATIO: f64 = 3.0;
 /// 松弛超时判据：累计松弛 (s)
@@ -3504,7 +3525,12 @@ const CAMPAIGN_MAX_S_PER_CYCLE: f64 = 3.0 * 452.0;
 /// "它一旦出现必须被看见"，而不是混进物理结论里
 #[derive(Clone, Copy, PartialEq)]
 enum FailKind {
+    /// 末端真的进了稠密大气（< 120 km 硬底线）
     AtmosphericEntry,
+    /// 末端低于设计门限（`--campaign-gate`，默认 200 km）但还在硬底线上
+    DesignMargin,
+    /// 占空比模式：等复原等到 `--max-wait` 还没回到 `--recover-km` 带宽内
+    ReboostTimeout,
     SlackTimeout,
     TensionOverload,
     Numerical,
@@ -3513,12 +3539,60 @@ enum FailKind {
 impl FailKind {
     fn label(self) -> &'static str {
         match self {
-            FailKind::AtmosphericEntry => "大气进入",
+            FailKind::AtmosphericEntry => "末端进大气",
+            FailKind::DesignMargin => "设计余量不足",
+            FailKind::ReboostTimeout => "复原超时",
             FailKind::SlackTimeout => "松弛超时",
             FailKind::TensionOverload => "张力超限",
             FailKind::Numerical => "数值失稳",
         }
     }
+}
+
+/// 两级大气判据：先看硬底线（120 km），再看设计门限（`--campaign-gate`，默认 200 km）。
+///
+/// 返回 `None` 表示还有余量。两个标签分开记，因为它们的含义完全不同：
+/// * `末端进大气` = 已经踩进稠密大气（这个高度上任何工程余量都谈不上了）；
+/// * `设计余量不足` = 还剩 120..200 km，但已经不该继续飞 —— 200 km 的阻力是 29 N 量级，
+///   再往下每 20 km 密度翻一倍（`--drag-probe` 的表）。
+fn tip_breach(tip_alt_km: f64, gate_km: f64) -> Option<FailKind> {
+    if tip_alt_km < CAMPAIGN_ENTRY_KM {
+        Some(FailKind::AtmosphericEntry)
+    } else if tip_alt_km < gate_km {
+        Some(FailKind::DesignMargin)
+    } else {
+        None
+    }
+}
+
+/// `--campaign-gate <km>`：设计门限（tip-down 时末端近地点高度）。默认 200 km。
+fn campaign_gate_km() -> f64 {
+    let g = oop_arg("--campaign-gate", CAMPAIGN_GATE_KM);
+    if !(g.is_finite() && g > 0.0) {
+        eprintln!("警告: --campaign-gate {g} 不是正数，按默认 {CAMPAIGN_GATE_KM} km 处理");
+        return CAMPAIGN_GATE_KM;
+    }
+    g
+}
+
+/// `--recover-km <km>`：占空比模式的复原带宽。默认 1 km。
+fn recover_km() -> f64 {
+    let r = oop_arg("--recover-km", DUTY_RECOVER_KM);
+    if !(r.is_finite() && r > 0.0) {
+        eprintln!("警告: --recover-km {r} 不是正数，按默认 {DUTY_RECOVER_KM} km 处理");
+        return DUTY_RECOVER_KM;
+    }
+    r
+}
+
+/// `--max-wait <s>`：占空比模式下一次复原最多等多久。默认 20000 s。
+fn max_wait_s() -> f64 {
+    let w = oop_arg("--max-wait", DUTY_MAX_WAIT_S);
+    if !(w.is_finite() && w > 0.0) {
+        eprintln!("警告: --max-wait {w} 不是正数，按默认 {DUTY_MAX_WAIT_S} s 处理");
+        return DUTY_MAX_WAIT_S;
+    }
+    w
 }
 
 /// 一圈的遥测（写进 `telemetry_campaign.csv` 的正是这一行）
@@ -3549,8 +3623,12 @@ struct CampaignCase {
     peak_hub_kn: f64,
     /// 失败（或结束）时刻质心近地点的**高度** (km)：`(R_E + a)·(1 − e) − R_E`
     end_perigee_km: f64,
-    /// 同一时刻 tip-down 时末端的高度 (km) = 近地点 − 80 km —— 判据就是它 < 120 km
+    /// 同一时刻 tip-down 时末端的高度 (km) = 近地点 − 80 km
     end_tip_down_km: f64,
+    /// 全程**最小**的 tip-down 末端近地点高度 (km)：判据真正看的是它
+    min_tip_down_km: f64,
+    /// 全程**实测**末端最低瞬时高度 (km)：飞过的最低点（不是轨道根数外推）
+    min_tip_instant_km: f64,
     /// 全程主站推力峰值 (N)：`--thrust` 抬到几千牛之后它就不动了 ⇒ 增益限幅，不是推力限幅
     max_thrust_n: f64,
     slack_total_s: f64,
@@ -3639,6 +3717,11 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     let mut slack_steps_total = 0usize;
     let mut peak_hub = 0.0f64;
     let mut max_thrust = 0.0f64;
+    // 门限观测：判据看的是 tip-down 末端近地点（轨道根数），同时也记实测最低点
+    let gate_km = campaign_gate_km();
+    let mut min_tip_down_km = f64::INFINITY;
+    let mut min_tip_instant_km = f64::INFINITY;
+    let tipd = 80.0; // km：末端比质心低多少（CAMPAIGN_TIP_DROP 的 km 版）
 
     let max_steps = (CAMPAIGN_CYCLES as f64 * CAMPAIGN_MAX_S_PER_CYCLE / dt) as usize;
     let mut step = 0usize;
@@ -3719,6 +3802,11 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         if thrust_now > max_thrust {
             max_thrust = thrust_now; // 大脑层实际下发的最大推力：跟 `--thrust` 限幅对比就能看出是谁在限
         }
+        // 实测末端瞬时高度（真飞过的最低点，与轨道根数外推是两回事）
+        let tip_inst = (sim.origin.add(sim.rel_pos[n_node - 1]).norm() - R_EARTH) / 1000.0;
+        if tip_inst < min_tip_instant_km {
+            min_tip_instant_km = tip_inst;
+        }
         if sim.has_slack() {
             cyc_slack_steps += 1;
             slack_steps_total += 1;
@@ -3759,9 +3847,12 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
             // 瞬时高度被残余偏心率带着上下摆几十公里；半长轴又把 e 的影响整个抹掉了。
             let (cmp, vcm, _, _) = sim.diagnostics();
             let a_rad = sma(cmp, vcm);
-            let tip_alt = perigee_alt(a_rad, ecc(cmp, vcm).norm()) - CAMPAIGN_TIP_DROP;
-            if tip_alt < CAMPAIGN_ENTRY_KM * 1000.0 {
-                fail = Some(FailKind::AtmosphericEntry);
+            let tip_km = perigee_alt(a_rad, ecc(cmp, vcm).norm()) / 1000.0 - tipd;
+            if tip_km < min_tip_down_km {
+                min_tip_down_km = tip_km;
+            }
+            if let Some(k) = tip_breach(tip_km, gate_km) {
+                fail = Some(k);
                 break;
             }
         }
@@ -3784,8 +3875,14 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     let end_perigee_km = perigee_alt(a_end, e_end) / 1000.0;
     let end_tip_down_km = end_perigee_km - CAMPAIGN_TIP_DROP / 1000.0;
     // 末态补判（同一条判据：最后一个采样点之后又掉下去了也算）
-    if fail.is_none() && end_tip_down_km < CAMPAIGN_ENTRY_KM {
-        fail = Some(FailKind::AtmosphericEntry);
+    if end_tip_down_km < min_tip_down_km {
+        min_tip_down_km = end_tip_down_km;
+    }
+    if fail.is_none() {
+        fail = tip_breach(end_tip_down_km, gate_km);
+    }
+    if min_tip_instant_km.is_infinite() {
+        min_tip_instant_km = (sim.origin.add(sim.rel_pos[n_node - 1]).norm() - R_EARTH) / 1000.0;
     }
     if fail.is_none() && slack_steps_total as f64 * dt > CAMPAIGN_SLACK_LIMIT_S {
         fail = Some(FailKind::SlackTimeout);
@@ -3809,6 +3906,8 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         peak_hub_kn: peak_hub / 1000.0,
         end_perigee_km,
         end_tip_down_km,
+        min_tip_down_km,
+        min_tip_instant_km,
         max_thrust_n: max_thrust,
         slack_total_s: slack_steps_total as f64 * dt,
         dv_mean,
@@ -3864,9 +3963,16 @@ fn run_campaign_mode() {
 
     println!();
     println!(
-        "{:>8} | {:>4} | {:>12} | {:>13} | {:>12} | {:>12} | {:>14} | {:>12} | {:>10} | {:>7} | {:>11} | {}",
+        "门限: tip-down 时末端近地点 < {:.0} km ⇒ 设计余量不足（硬底线 {:.0} km ⇒ 末端进大气）；\
+         半长轴只是报告列",
+        campaign_gate_km(),
+        CAMPAIGN_ENTRY_KM
+    );
+    println!(
+        "{:>8} | {:>4} | {:>12} | {:>13} | {:>12} | {:>12} | {:>14} | {:>10} | {:>11} | {:>12} | {:>10} | {:>7} | {:>11} | {}",
         "质量kg", "圈数", "通过量(t/天)", "末态CM高度km", "末态a高度km", "近地点高度km",
-        "末端朝地高度km", "峰值T_hub_kN", "峰值推力N", "松弛s", "Δv(m/s/圈)", "失效模式"
+        "末端朝地高度km", "最小末端km", "门限余量km", "峰值T_hub_kN", "峰值推力N", "松弛s",
+        "Δv(m/s/圈)", "失效模式"
     );
     for c in cases.iter() {
         let thr = match c.throughput_t_day() {
@@ -3874,7 +3980,7 @@ fn run_campaign_mode() {
             None => "-".to_string(),
         };
         println!(
-            "{:>8.0} | {:>4} | {:>12} | {:>13.1} | {:>12.1} | {:>12.1} | {:>14.1} | {:>12.1} | {:>10.0} | {:>7.2} | {:>11.3} | {}",
+            "{:>8.0} | {:>4} | {:>12} | {:>13.1} | {:>12.1} | {:>12.1} | {:>14.1} | {:>10.1} | {:>11.1} | {:>12.1} | {:>10.0} | {:>7.2} | {:>11.3} | {}",
             c.mass_kg,
             c.cycles.len(),
             thr,
@@ -3882,6 +3988,8 @@ fn run_campaign_mode() {
             c.end_a_alt_km,
             c.end_perigee_km,
             c.end_tip_down_km,
+            c.min_tip_instant_km,
+            c.min_tip_down_km - campaign_gate_km(),
             c.peak_hub_kn,
             c.max_thrust_n,
             c.slack_total_s,
@@ -4004,6 +4112,442 @@ fn run_campaign_mode() {
         );
     }
     println!("遥测: telemetry_campaign.csv");
+}
+
+
+// ============================================================================================
+// 实验十 (--campaign-duty)：占空比模式 —— 节奏由**复原**决定，不是由自转周期决定
+// --------------------------------------------------------------------------------------------
+// `--campaign` 假设"每圈一次捕获 + 一次抛载"，也就是每 419 s（自转周期）或 452 s（拍频）一件。
+// 那个假设与物理无关：抓到 2 t 会把质心吃掉 60 m/s 量级的 Δv，主站电推要**把它补回来**才能
+// 再抓下一件。所以可持续的节奏是"复原要多久就多久"，而不是"系绳转一圈就抓一件"。
+//
+// 本模式的政策（唯一可调的就是这三个数，全部可从命令行给）：
+//   捕获 (tip-down, 抓取误差与 `--campaign` 完全相同 (-40,+30) m/s)
+//   → 抛载 (tip-up, 零相对速度)
+//   → **等**：质心半长轴回到 (初始 520 km − `--recover-km`) 以内（大脑层继续工作）
+//   → 下一个 tip-down 再抓
+// 等超过 `--max-wait` 还没恢复 ⇒ 这一档的失效模式就是「复原超时」：增推跟不上。
+//
+// 报告量：节奏（两次捕获的平均间隔）、件/天、通过量、推力占空比（平均 |F_hub| / 限幅）、
+// 峰值张力、实测末端最低点、门限余量、平均复原等待，以及结论。
+// ============================================================================================
+
+/// 一档载荷的占空比结果
+struct DutyCase {
+    mass_kg: f64,
+    /// 送出去的件数（= 完成的捕获-抛载对数）
+    payloads: usize,
+    /// 平均两次**捕获**的间隔 (s)：0 = 少于两件，节奏无从定义
+    cadence_s: f64,
+    /// 件/天 = 86400 / 节奏
+    per_day: f64,
+    /// 通过量 t/天：只有"跑满 + 不失效"才定义（否则节奏就不是可持续的）
+    throughput_t_day: Option<f64>,
+    /// 推力占空比：全程平均 |F_hub| / 限幅
+    thrust_duty: f64,
+    thrust_max_n: f64,
+    peak_hub_kn: f64,
+    /// 实测末端最低瞬时高度 (km)
+    min_tip_instant_km: f64,
+    /// 全程最小 tip-down 末端近地点高度 (km)
+    min_tip_down_km: f64,
+    /// 平均复原等待 (s)
+    mean_wait_s: f64,
+    fail: Option<FailKind>,
+    /// 抛载请求被末端质量保底钳住的次数（应恒为 0）
+    clamped: usize,
+}
+
+impl DutyCase {
+    fn completed(&self) -> bool {
+        self.fail.is_none() && self.payloads >= DUTY_PAYLOADS
+    }
+    fn label(&self) -> &'static str {
+        match self.fail {
+            Some(f) => f.label(),
+            None if self.completed() => "可持续",
+            None => "件数不足（撞安全壁钟）",
+        }
+    }
+}
+
+/// 跑一档载荷的占空比战役
+fn run_duty_case(mass_kg: f64) -> DutyCase {
+    let cfg = skyhook_cfg();
+    let seg_len = cfg.total_len / cfg.n_segments as f64;
+    let mut sim = Skyhook::new(&cfg);
+    let (cm_init, vcm_init, _, _) = sim.diagnostics();
+    let mut ctrl = HierarchicalController::new(cm_init.norm() - R_EARTH, seg_len);
+    ctrl.enable_spinal = true;
+    ctrl.enable_cerebellum = true;
+    ctrl.enable_brain = true;
+    ctrl.max_hub_thrust = hub_thrust_limit();
+    ctrl.t_nom = sim.t_nominal;
+    ctrl.l0_ref = sim.rest_len[0];
+
+    let n_node = sim.rel_pos.len();
+    let dt = CAMPAIGN_DT;
+    let sma = |r: Vec3, v: Vec3| 1.0 / (2.0 / r.norm() - v.dot(v) / MU);
+    let ecc = |r: Vec3, v: Vec3| {
+        let rn = r.norm();
+        r.scale(v.dot(v) - MU / rn)
+            .sub(v.scale(r.dot(v)))
+            .scale(1.0 / MU)
+    };
+    let perigee_alt = |a_rad: f64, e: f64| a_rad * (1.0 - e) - R_EARTH;
+
+    let a_target = sma(cm_init, vcm_init); // 520 km 圆轨道（质心）
+    let cap = ctrl.max_hub_thrust;
+    let gate_km = campaign_gate_km();
+    let recover_m = recover_km() * 1000.0;
+    let max_wait = max_wait_s();
+
+    #[derive(PartialEq)]
+    enum St {
+        Capture,
+        Release,
+        Recover,
+    }
+    let mut st = St::Capture;
+
+    let mut captures: Vec<f64> = Vec::new();
+    let mut waits: Vec<f64> = Vec::new();
+    let mut fail: Option<FailKind> = None;
+    let mut clamped = 0usize;
+    let mut next_capture_t = std::f64::consts::PI / cfg.omega; // 首次 tip-down
+    let mut since_capture = 0usize;
+    let mut release_t = 0.0f64;
+    let (mut peak_hub, mut max_thrust) = (0.0f64, 0.0f64);
+    let (mut duty_sum, mut duty_steps) = (0.0f64, 0usize);
+    let mut min_tip_instant_km = f64::INFINITY;
+    let mut min_tip_down_km = f64::INFINITY;
+    let mut slack_steps_total = 0usize;
+
+    let max_steps = (DUTY_PAYLOADS as f64 * (max_wait + 2.0 * CAMPAIGN_TURN_S) / dt) as usize;
+    let mut step = 0usize;
+    while step <= max_steps && captures.len() < DUTY_PAYLOADS && fail.is_none() {
+        let t = step as f64 * dt;
+
+        // ---- 1. 状态机（先事件、后采样，与 --campaign 同序）
+        let align = sim.tip_radial_alignment();
+        match st {
+            St::Capture => {
+                if t >= next_capture_t && align < -0.999 {
+                    sim.capture_payload(mass_kg, CAMPAIGN_CAPTURE_DV);
+                    sim.compute_accelerations(); // 质量变了：立刻重算
+                    captures.push(t);
+                    st = St::Release;
+                    since_capture = 0;
+                }
+            }
+            St::Release => {
+                since_capture += 1;
+                if align > 0.999 && since_capture >= CAMPAIGN_REL_GUARD {
+                    let m_actual = sim.release_payload(mass_kg, Vec3::default());
+                    sim.compute_accelerations();
+                    if m_actual < mass_kg {
+                        clamped += 1;
+                    }
+                    st = St::Recover;
+                    release_t = t;
+                }
+            }
+            St::Recover => {
+                if step % 100 == 0 {
+                    let (cmp, vcm, _, _) = sim.diagnostics();
+                    if sma(cmp, vcm) >= a_target - recover_m {
+                        waits.push(t - release_t);
+                        st = St::Capture;
+                        next_capture_t = t; // 下一个 tip-down 就能抓
+                    } else if t - release_t > max_wait {
+                        waits.push(t - release_t);
+                        fail = Some(FailKind::ReboostTimeout);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ---- 2. 观测量
+        let t_hub = sim.tensions[0];
+        if t_hub > peak_hub {
+            peak_hub = t_hub;
+        }
+        let thrust_now = sim.hub_thrust.norm();
+        if thrust_now > max_thrust {
+            max_thrust = thrust_now;
+        }
+        if cap > 0.0 {
+            duty_sum += thrust_now / cap;
+            duty_steps += 1;
+        }
+        let tip_inst = (sim.origin.add(sim.rel_pos[n_node - 1]).norm() - R_EARTH) / 1000.0;
+        if tip_inst < min_tip_instant_km {
+            min_tip_instant_km = tip_inst;
+        }
+        if sim.has_slack() {
+            slack_steps_total += 1;
+        }
+
+        // ---- 3. 判据（与 --campaign 同一套，先到先判）
+        let mut v_max = 0.0f64;
+        let mut finite = t_hub.is_finite();
+        for i in 0..n_node {
+            let v = sim.vel[i].norm();
+            let p = sim.rel_pos[i];
+            if !v.is_finite() || !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                finite = false;
+            }
+            if v > v_max {
+                v_max = v;
+            }
+        }
+        for &tt in sim.tensions.iter() {
+            if !tt.is_finite() {
+                finite = false;
+            }
+        }
+        if !finite || v_max > CAMPAIGN_V_BREAK {
+            fail = Some(FailKind::Numerical);
+            break;
+        }
+        if t_hub > CAMPAIGN_TENSION_RATIO * sim.t_nominal {
+            fail = Some(FailKind::TensionOverload);
+            break;
+        }
+        if slack_steps_total as f64 * dt > CAMPAIGN_SLACK_LIMIT_S {
+            fail = Some(FailKind::SlackTimeout);
+            break;
+        }
+        if step % 100 == 0 {
+            let (cmp, vcm, _, _) = sim.diagnostics();
+            let a_rad = sma(cmp, vcm);
+            let tip_km = perigee_alt(a_rad, ecc(cmp, vcm).norm()) / 1000.0
+                - CAMPAIGN_TIP_DROP / 1000.0;
+            if tip_km < min_tip_down_km {
+                min_tip_down_km = tip_km;
+            }
+            if let Some(k) = tip_breach(tip_km, gate_km) {
+                fail = Some(k);
+                break;
+            }
+        }
+
+        // ---- 4. 分层控制（与 --campaign 同节拍）
+        ctrl.update_spinal(&mut sim, dt);
+        ctrl.update_cerebellum(&mut sim, dt);
+        if step % 100 == 0 {
+            ctrl.update_brain(&mut sim);
+        }
+        sim.step(dt);
+        step += 1;
+    }
+
+    // 末态补一次门限观测（最后一个采样点之后可能又掉下去了）
+    let (cm_end, vcm_end, _, _) = sim.diagnostics();
+    let tip_end_km = perigee_alt(sma(cm_end, vcm_end), ecc(cm_end, vcm_end).norm()) / 1000.0
+        - CAMPAIGN_TIP_DROP / 1000.0;
+    if tip_end_km < min_tip_down_km {
+        min_tip_down_km = tip_end_km;
+    }
+    if fail.is_none() {
+        fail = tip_breach(tip_end_km, gate_km);
+    }
+    if min_tip_instant_km.is_infinite() {
+        min_tip_instant_km = (sim.origin.add(sim.rel_pos[n_node - 1]).norm() - R_EARTH) / 1000.0;
+    }
+    if min_tip_down_km.is_infinite() {
+        min_tip_down_km = tip_end_km;
+    }
+
+    let n = captures.len();
+    let cadence = if n >= 2 {
+        (captures[n - 1] - captures[0]) / (n - 1) as f64
+    } else {
+        0.0
+    };
+    let per_day = if cadence > 0.0 { 86400.0 / cadence } else { 0.0 };
+    let completed = fail.is_none() && n >= DUTY_PAYLOADS;
+    DutyCase {
+        mass_kg,
+        payloads: n,
+        cadence_s: cadence,
+        per_day,
+        throughput_t_day: if completed && cadence > 0.0 {
+            Some(mass_kg * per_day / 1000.0)
+        } else {
+            None
+        },
+        thrust_duty: if duty_steps > 0 {
+            duty_sum / duty_steps as f64
+        } else {
+            0.0
+        },
+        thrust_max_n: max_thrust,
+        peak_hub_kn: peak_hub / 1000.0,
+        min_tip_instant_km,
+        min_tip_down_km,
+        mean_wait_s: if waits.is_empty() {
+            0.0
+        } else {
+            waits.iter().sum::<f64>() / waits.len() as f64
+        },
+        fail,
+        clamped,
+    }
+}
+
+/// `--campaign-duty` 入口：节奏由复原决定，扫同样的载荷档位
+fn run_campaign_duty_mode() {
+    print_run_params("--campaign-duty");
+    let masses = campaign_masses();
+    let cfg = skyhook_cfg();
+    let cap = hub_thrust_limit();
+    let gate_km = campaign_gate_km();
+    let recover = recover_km();
+    let max_wait = max_wait_s();
+
+    // 推进剂记账的"理论节奏"：每 kg 载荷每圈 2·ω·L/M 的 Δv，除以 (F/M) 就是纯预算时间
+    let m_sys = cfg.hub_mass + cfg.tether_mass + cfg.tip_mass;
+    let m_cm_off = {
+        let n = cfg.n_segments + 1;
+        let seg = cfg.total_len / cfg.n_segments as f64;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..n {
+            let m = if i == 0 {
+                cfg.hub_mass
+            } else if i == n - 1 {
+                cfg.tip_mass
+            } else {
+                cfg.tether_mass / (cfg.n_segments - 1) as f64
+            };
+            num += m * i as f64 * seg;
+            den += m;
+        }
+        num / den
+    };
+    let dv_per_kg = 2.0 * cfg.omega * (cfg.total_len - m_cm_off) / m_sys;
+    let est_s = |mass: f64| mass * dv_per_kg * m_sys / cap;
+
+    println!(
+        "=== 占空比战役 (--campaign-duty)：{} 档载荷，每档 {} 件；节奏由**复原**决定 ===",
+        masses.len(),
+        DUTY_PAYLOADS
+    );
+    println!(
+        "政策: 捕获 (tip-down, dv_err ({:+.0}, {:+.0}) m/s) → 抛载 (tip-up) → 等质心半长轴回到 \
+         目标 − {:.1} km 以内 → 下一个 tip-down 再抓；等超过 {:.0} s ⇒ 复原超时（增推跟不上）",
+        CAMPAIGN_CAPTURE_DV.x,
+        CAMPAIGN_CAPTURE_DV.y,
+        recover,
+        max_wait
+    );
+    println!(
+        "门限: tip-down 末端近地点 < {:.0} km ⇒ 设计余量不足（硬底线 {:.0} km ⇒ 末端进大气）；\
+         主站电推限幅 {:.0} N",
+        gate_km, CAMPAIGN_ENTRY_KM, cap
+    );
+    println!(
+        "推进剂记账（只看预算，与旧表的 419 s/件假设同一套）: 每 kg 每件 {:.4} m/s ⇒ {:.0} N 下 \
+         250 kg 要 {:.0} s、100 kg 要 {:.0} s",
+        dv_per_kg,
+        cap,
+        est_s(250.0),
+        est_s(100.0)
+    );
+    println!();
+
+    let mut cases: Vec<DutyCase> = Vec::with_capacity(masses.len());
+    for &m in masses.iter() {
+        cases.push(run_duty_case(m));
+    }
+
+    println!(
+        "{:>8} | {:>4} | {:>9} | {:>7} | {:>12} | {:>10} | {:>10} | {:>12} | {:>10} | {:>11} | {:>10} | {}",
+        "质量kg", "件数", "节奏s", "件/天", "通过量(t/天)", "推力占空比", "峰值推力N",
+        "峰值T_hub_kN", "最小末端km", "门限余量km", "平均复原s", "结论"
+    );
+    for c in cases.iter() {
+        let thr = match c.throughput_t_day {
+            Some(v) => format!("{:.3}", v),
+            None => "-".to_string(),
+        };
+        let cad = if c.cadence_s > 0.0 {
+            format!("{:.1}", c.cadence_s)
+        } else {
+            "-".to_string()
+        };
+        println!(
+            "{:>8.0} | {:>4} | {:>9} | {:>7.2} | {:>12} | {:>9.1}% | {:>10.0} | {:>12.1} | {:>10.1} | {:>11.1} | {:>10.0} | {}",
+            c.mass_kg,
+            c.payloads,
+            cad,
+            c.per_day,
+            thr,
+            100.0 * c.thrust_duty,
+            c.thrust_max_n,
+            c.peak_hub_kn,
+            c.min_tip_instant_km,
+            c.min_tip_down_km - gate_km,
+            c.mean_wait_s,
+            c.label()
+        );
+    }
+    println!();
+    // ---- 实测节奏 vs 推进剂记账
+    println!("节奏对比（实测 vs 只按推进剂预算的估计）:");
+    let mut mismatch = false;
+    for c in cases.iter() {
+        let est = est_s(c.mass_kg);
+        if c.cadence_s <= 0.0 {
+            println!("  {:>5.0} kg: 没有两件载荷，节奏无从定义（{}）", c.mass_kg, c.label());
+            continue;
+        }
+        let ratio = c.cadence_s / est;
+        if (ratio - 1.0).abs() > 0.30 {
+            mismatch = true;
+        }
+        println!(
+            "  {:>5.0} kg: 实测 {:.0} s/件 vs 估计 {:.0} s/件 ⇒ 比值 {:.2}；\
+             实测 {:.3} 件/天，合计 {:.3} t/天{}",
+            c.mass_kg,
+            c.cadence_s,
+            est,
+            ratio,
+            c.per_day,
+            c.mass_kg * c.per_day / 1000.0,
+            if c.throughput_t_day.is_some() { "" } else { "（未跑满，不作通过量）" }
+        );
+    }
+    if mismatch {
+        // 一阶指数回落的时间常数（从大脑层律直接推，不猜）：
+        //   Δȧ = (2a/v)·f_t/M，f_t ≈ k_a·Δa  ⇒  τ = M·v/(2·a·k_a)
+        let k_a = HierarchicalController::new(0.0, 1.0).brain_k_a;
+        let r_cm = R_EARTH + cfg.altitude + m_cm_off;
+        let v_cm = (MU / r_cm).sqrt();
+        let tau = m_sys * v_cm / (2.0 * r_cm * k_a);
+        println!(
+            "FINDING  实测节奏与推进剂预算差得超过 30%：**错的项是推力，不是预算**。\
+             大脑层的律 f_t = k_a·(a_target − a) − k_e·(e·r̂)，k_a = {:.3} N/m ⇒ a 误差 10 km 时它\
+             只下 100 N —— 限幅 {:.0} N 的 1/{:.0}，所以「满推 1200 s」这个前提根本不成立。\
+             复原是一阶指数回落，时间常数 τ = M·v/(2·a·k_a) = {:.0} s（与载荷质量、与限幅都无关），\
+             从 Δa 回到 {:.1} km 要 τ·ln(Δa/带宽)：Δa = 15 km 时 {:.0} s，Δa = 230 km 时 {:.0} s。",
+            k_a,
+            cap,
+            cap / (k_a * 1.0e4),
+            tau,
+            recover,
+            tau * (15.0 / recover).ln(),
+            tau * (230.0 / recover).ln()
+        );
+    }
+    let clamps: usize = cases.iter().map(|c| c.clamped).sum();
+    if clamps > 0 {
+        println!("注意: 有 {} 次抛载请求被末端质量保底（{:.0} kg）钳掉", clamps, cfg_min_tip());
+    }
+    println!("（本模式不写遥测 CSV：它要跑几十万秒，逐行落盘没有意义）");
 }
 
 /// `SkyhookConfig::default().min_tip_mass`（只为了在打印里露一次保底值）
@@ -4464,6 +5008,11 @@ fn main() {
     // （`oop_arg` 就是通用的数值开关解析器，这里直接复用）
     if std::env::args().any(|a| a == "--lorentz") {
         run_lorentz_mode(oop_arg("--lorentz-current", 1.0));
+        return;
+    }
+    // 第十个实验模式：占空比战役（--campaign-duty）。节奏由复原决定，见 run_campaign_duty_mode
+    if std::env::args().any(|a| a == "--campaign-duty") {
+        run_campaign_duty_mode();
         return;
     }
     // 第九个实验模式：大气阻力探针（--drag-probe）。独立模式，只写 telemetry_drag_sink.csv

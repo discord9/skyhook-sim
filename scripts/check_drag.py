@@ -116,7 +116,7 @@ def campaign(thrust, drag, grid=None):
         if "|" not in s or "质量kg" in s:
             continue
         f = [x.strip() for x in s.split("|")]
-        if len(f) != 12:
+        if len(f) != 14:  # 战役表 14 列（见 check_campaign.py 的 COLS）
             continue
         rows.append(
             {
@@ -125,8 +125,8 @@ def campaign(thrust, drag, grid=None):
                 "end_a_km": float(f[4]),
                 "perigee_km": float(f[5]),
                 "tip_down_km": float(f[6]),
-                "max_thrust_n": float(f[8]),
-                "mode": f[11],
+                "max_thrust_n": float(f[10]),
+                "mode": f[13],
             }
         )
     if headline is None:
