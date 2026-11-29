@@ -2420,10 +2420,7 @@ impl App {
         } else {
             "—".to_string()
         };
-        p.text(egui::pos2(rect.left() + 8.0, top + 2.0), egui::Align2::LEFT_TOP, name,
-               egui::FontId::monospace(10.0), egui::Color32::from_rgb(160, 180, 205));
-        p.text(egui::pos2(rect.right() - 8.0, top + 2.0), egui::Align2::RIGHT_TOP, cur_txt,
-               egui::FontId::monospace(10.0), color);
+        let header_col = egui::Color32::from_rgb(160, 180, 205);
         // 数据源：(x 键, 值)。idx 4 = 运营半长轴，横轴是**仿真时间**，取 App 自己的累计历史；
         // 其余三条是最近 240 帧的环（x 也是帧上的仿真时间）。
         let series: Vec<(f64, f64)> = if idx == 4 {
@@ -2446,10 +2443,45 @@ impl App {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        if !(hi > lo) {
+        // 恒定信号也是数据：量程退化（hi−lo 小到没意义）时不能"什么都不画"，
+        // 而是画一条**中线上的水平线** + 把值标在轴上 + 标题加「（恒定）」。
+        let span = hi - lo;
+        let degenerate = !(span > 1e-9 * hi.abs().max(1.0).max(lo.abs()));
+        if !hi.is_finite() || !lo.is_finite() {
             let _ = resp.on_hover_text(note);
             return;
         }
+        let (dec, mid_only) = if degenerate {
+            let av = hi.abs().max(lo.abs());
+            let d = if av < 1e-3 {
+                6
+            } else if av < 0.1 {
+                5
+            } else if av < 10.0 {
+                3
+            } else {
+                2
+            };
+            (d, true)
+        } else {
+            (if span < 0.01 { 4 } else if span < 10.0 { 2 } else { 1 }, false)
+        };
+        if degenerate {
+            // 对称展开 ±1：曲线正好落在中线（y = 50%），读数仍然是那个常数值
+            let v = 0.5 * (lo + hi);
+            lo = v - 1.0;
+            hi = v + 1.0;
+        }
+        // 表头：左 = 名字（恒定信号加「（恒定）」），右 = 当前值
+        let name_txt = if mid_only {
+            format!("{name}（恒定）")
+        } else {
+            name.to_string()
+        };
+        p.text(egui::pos2(rect.left() + 8.0, top + 2.0), egui::Align2::LEFT_TOP, name_txt,
+               egui::FontId::monospace(10.0), header_col);
+        p.text(egui::pos2(rect.right() - 8.0, top + 2.0), egui::Align2::RIGHT_TOP, cur_txt,
+               egui::FontId::monospace(10.0), color);
         let n = series.len();
         let (xs, xe) = (series[0].0, series[n - 1].0);
         let xspan = (xe - xs).max(1e-9);
@@ -2463,12 +2495,16 @@ impl App {
         // 左侧刻度栏：min / mid / max 三个**真实数值**贴在左边缘，曲线从刻度栏右边开始
         let y_of = |v: f64| plot_top + 3.0 + (ph - 6.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
         let mid = 0.5 * (lo + hi);
-        let dec = if hi - lo < 0.01 { 4 } else if hi - lo < 10.0 { 2 } else { 1 };
-        for (v, align) in [
-            (hi, egui::Align2::RIGHT_TOP),
-            (mid, egui::Align2::RIGHT_CENTER),
-            (lo, egui::Align2::RIGHT_BOTTOM),
-        ] {
+        let tick_labels: Vec<(f64, egui::Align2)> = if mid_only {
+            vec![(mid, egui::Align2::RIGHT_CENTER)]
+        } else {
+            vec![
+                (hi, egui::Align2::RIGHT_TOP),
+                (mid, egui::Align2::RIGHT_CENTER),
+                (lo, egui::Align2::RIGHT_BOTTOM),
+            ]
+        };
+        for (v, align) in tick_labels {
             p.text(
                 egui::pos2(plot_l - 4.0, y_of(v)),
                 align,
@@ -2477,9 +2513,9 @@ impl App {
                 dim,
             );
         }
-        // 中值虚线：点线（2 亮 3 暗），压在曲线下面
+        // 中值虚线：点线（2 亮 3 暗），压在曲线下面；恒定信号时它和曲线重合，直接不画
         let mut xm = plot_l;
-        while xm < plot_r {
+        while !mid_only && xm < plot_r {
             p.line_segment(
                 [egui::pos2(xm, y_of(mid)), egui::pos2((xm + 2.0).min(plot_r), y_of(mid))],
                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 72, 96)),
