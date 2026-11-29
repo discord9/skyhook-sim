@@ -969,6 +969,19 @@ impl App {
         }
     }
 
+    /// `--panels 11111`：直接给 5 个面板的开关（截图/自检用，绕过 eframe 存储的掩码）
+    fn apply_panel_mask(&mut self, mask: &str) {
+        let bit = |i: usize, d: bool| mask.as_bytes().get(i).map(|b| *b == b'1').unwrap_or(d);
+        self.p_t_hub = bit(0, true);
+        self.p_l0 = bit(1, true);
+        self.p_e = bit(2, true);
+        self.p_spec = bit(3, true);
+        self.p_a = bit(4, false);
+        self.placed = [true; 5];
+        self.settle = 150;
+        self.areas_reset = false;
+    }
+
     /// 运营节拍的一行读数（只在运营模式显示）：件数 / 节拍 / 吞吐 / 状态 / 当前 Δa。
     /// 节拍 = 两次**捕获**的平均间隔（只有 >= 2 件才有定义）；吞吐 ton/天 = 载荷 × 86400 / 节拍。
     fn duty_line(&self, s: &Snap) -> String {
@@ -990,15 +1003,14 @@ impl App {
             _ => "等待窗口",
         };
         let target_km = (self.sim.duty_a_target - R_EARTH) / 1e3;
+        // 一行、按用户给的字段顺序：件数 · 平均节拍 · t/天 · 状态 · 当前 Δa
         format!(
-            "运营：第 {:2} 件 · 节拍 {:6.1} s · {:5.2} t/天 · 状态 {} · 当前 Δa = {:+.2} km（目标 {:.1} km，带宽 ±{:.1} km）",
+            "运营：第 {} 件 · 节拍 {:.0} s · {:.2} t/天 · 状态 {} · 当前 Δa = {:+.2} km",
             self.sim.duty_delivered,
             cadence,
             t_day,
             status,
             s.a_alt - target_km,
-            target_km,
-            self.load.duty_band_km,
         )
     }
 
@@ -1041,6 +1053,7 @@ impl App {
         // 控制栏分两行：一行放"运行 / 操作"（每帧都在点），一行放"状态 / 控制 / 实验 / 视图"。
         // 挤在一行时最后几个控件会被窗口右边缘切掉（窄窗口下 100% 发生），两行都留得住。
         let row1 = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0; // 条目多，间距收到 6 px（省 ~30 px/行）
             if ui.button(if self.paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
                 self.paused = !self.paused;
             }
@@ -1092,13 +1105,20 @@ impl App {
         .rect
         .width();
         let row2 = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.checkbox(&mut self.load.auto, "自动捕获")
                 .on_hover_text("到 t = 209.4 s 自动捕获一次（--bare 预设会关掉它，之后可以再打开）");
-            let seq_box = ui.checkbox(&mut self.load.seq, "周期作业（捕获 → 抛载）")
-                .on_hover_text("按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。\n与「运营节拍」互斥：打开它会关掉运营节拍。");
-            ui.add(egui::DragValue::new(&mut self.load.seq_n).speed(0.1).range(1..=10)
-                .prefix("每 ").suffix(" 圈"));
-            if seq_box.changed() {
+            // 周期作业与运营节拍互斥：只显示**当前开着**那一组的时间参数（另一组的控件藏起来），
+            // 这样 963 px 宽的窗口里两行也不会溢出。
+            let mut seq_changed = false;
+            if !self.load.duty {
+                let seq_box = ui.checkbox(&mut self.load.seq, "周期作业")
+                    .on_hover_text("周期作业（捕获 → 抛载）：按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。\n与「运营节拍」互斥：打开它会关掉运营节拍。");
+                ui.add(egui::DragValue::new(&mut self.load.seq_n).speed(0.1).range(1..=10)
+                    .prefix("每 ").suffix(" 圈"));
+                seq_changed = seq_box.changed();
+            }
+            if seq_changed {
                 if self.load.seq {
                     self.load.duty = false; // 两个作业模式互斥
                 }
@@ -1109,8 +1129,8 @@ impl App {
                 self.sim.load.seq_n = self.load.seq_n;
             }
             // 运营节拍（等补能恢复）：节奏由"质心半长轴复原要多久"决定（= CLI 的 --campaign-duty）
-            let duty_box = ui.checkbox(&mut self.load.duty, "运营节拍（等补能恢复）")
-                .on_hover_text("抓一件 → 抛出去 → **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续增推）→ 再抓下一件。\n节奏因此由复原速度决定，而不是由自转周期决定；等超过「最长等待」记一次「复原超时」。\n与「周期作业」互斥：打开它会关掉周期作业。");
+            let duty_box = ui.checkbox(&mut self.load.duty, "运营节拍")
+                .on_hover_text("运营节拍（等补能恢复）：抓一件 → 抛出去 → **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续增推）→ 再抓下一件。\n节奏因此由复原速度决定，而不是由自转周期决定；等超过「最长等待」记一次「复原超时」。\n与「周期作业」互斥：打开它会关掉周期作业。");
             if duty_box.changed() {
                 if self.load.duty {
                     self.load.seq = false; // 两个作业模式互斥
@@ -1156,7 +1176,7 @@ impl App {
             ui.separator();
             // 面外场景（RFC-0002 §3 Phase B）：勾上 = 重置到 t = 0 并打一个法向速度冲量
             let mut oop = self.sim.oop;
-            let oop_box = ui.checkbox(&mut oop, "面外初始扰动").on_hover_text("面外初始扰动（1 m/s）：在 t=0 给末端一个沿轨道面法向的 1 m/s 速度冲量，主站反向补偿，总动量为零、质心轨道不动。不勾时平面平衡解使 z 恒为 0（不是“三维没开”）。");
+            let oop_box = ui.checkbox(&mut oop, "面外扰动").on_hover_text("面外初始扰动（1 m/s，勾上会重置到 t=0）：在 t=0 给末端一个沿轨道面法向的 1 m/s 速度冲量，主站反向补偿，总动量为零、质心轨道不动。不勾时平面平衡解使 z 恒为 0（不是“三维没开”）。");
             if oop_box.changed() {
                 self.sim.set_oop(oop);
                 self.hist.clear();
@@ -1303,14 +1323,25 @@ impl App {
         let gap = 8.0;
         // 默认平铺：宽度够就一行四块，否则 2×2；每块至少 HIGH 高。
         // 底部放不下就**从三视口身上拿**（视口变矮），而不是把图表压扁。
-        const CHROME_W: f32 = 10.0;
+        const CHROME_W: f32 = 14.0; // 窗口自身边框的实测宽度（~10.6）+ 余量
         const HEADER: f32 = 26.0; // 紧凑标题栏（18）+ 内边距
         const HIGH: f32 = 140.0; // 目标绘图高度
         let avail_w = area.width() - gap;
-        let pw_a = ((avail_w - 5.0 * gap - 4.0 * CHROME_W) / 4.0).max(60.0);
-        let cols0 = if pw_a >= 250.0 { 4usize } else { 2usize };
-        let rows0 = 4usize.div_ceil(cols0);
-        let pw = if cols0 == 4 {
+        // 列数按**当前显示的面板数**算（4 块或开了运营 a 的 5 块）：先试着一排放得下，
+        // 放不下再退成两列
+        let panels: [(&str, bool); 5] = [
+            ("T_hub（主站张力）", self.p_t_hub),
+            ("L0（绞盘原长）", self.p_l0),
+            ("e（偏心率）", self.p_e),
+            ("频谱（flex_rms）", self.p_spec),
+            ("运营 a（半长轴）", self.p_a),
+        ];
+        let n_vis = panels.iter().filter(|(_, sh)| *sh).count().max(1);
+        let pw_a = ((avail_w - (n_vis as f32 + 1.0) * gap - n_vis as f32 * CHROME_W) / n_vis as f32)
+            .max(60.0);
+        let cols0 = if pw_a >= 200.0 { n_vis } else { 2usize.min(n_vis) };
+        let rows0 = n_vis.div_ceil(cols0);
+        let pw = if cols0 == n_vis {
             pw_a
         } else {
             ((avail_w - 3.0 * gap - 2.0 * CHROME_W) / 2.0).max(60.0)
@@ -1343,13 +1374,6 @@ impl App {
                 relayout = true;
             }
         }
-        let panels: [(&str, bool); 5] = [
-            ("T_hub（主站张力）", self.p_t_hub),
-            ("L0（绞盘原长）", self.p_l0),
-            ("e（偏心率）", self.p_e),
-            ("频谱（flex_rms）", self.p_spec),
-            ("运营 a（半长轴）", self.p_a),
-        ];
         // 顺序流式摆放：每个面板放到"上一块的右边缘 + gap"，放不下就换行。
         // 位置用上一帧的实测矩形推进 ⇒ 结构上不可能重叠，也永远在窗口内。
         let mut cursor = egui::pos2(area.left() + gap, band_top + gap);
@@ -2071,6 +2095,7 @@ impl App {
         let color = [egui::Color32::from_rgb(255, 170, 60),
                      egui::Color32::from_rgb(90, 210, 130),
                      egui::Color32::from_rgb(120, 170, 255),
+                     egui::Color32::from_rgb(150, 220, 190),
                      egui::Color32::from_rgb(150, 220, 190)][idx];
         // ---- 表头只有一行：左 = 名字，右 = 当前值（量程、参考值、读法都进 tooltip）
         let top = rect.top();
@@ -2451,6 +2476,12 @@ const HELP_TEXT: &str = "\
           左下角块给真实 max|y| / max|z|（米）。主键拖拽旋转，双击回到默认视角。
           面外模态关着时 z 恒为 0，块里写「面外 max|z| = 0.000 m」。
 末端 2 km 绳尖居中、100 m 网格；最后一段 10 km 比视口大，所以斜着出画。
+【运营节拍】控制栏「运营节拍（等补能恢复）」= CLI 的 `--campaign-duty`：抓一件 → tip-up 抛出 →
+           **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续用主站电推增推）→ 下一个 tip-down 再抓。
+          节奏因此由**复原速度**决定，而不是自转周期；等超过「最长等待」记一次「复原超时」。
+          与「周期作业」互斥（同时只开一个）。HUD 多一行：件数 / 平均节拍 / t/天 / 状态 / 当前 Δa。
+          「视图 → 运营半长轴 a」打开第 5 块面板，能看见「打下去—推回来」的锯齿（每格 = 一件载荷）。
+          命令行：`--duty --mass 250 --thrust 500 --band 1.0 --max-wait 20000`。
 【面外模态】控制栏「面外模态 --oop」/ CLI `--oop`：勾上即**重置到 t = 0**并注入 Phase B 的
           确定性扰动——末端 +n̂·1 m/s、主站 −n̂·1·m_tip/m_hub（n̂ = 初始角动量方向，
           零净动量 ⇒ 质心不动）。默认关闭：关着时 z ≡ 0，物理与数字与以前一致。
@@ -2525,12 +2556,20 @@ fn main() -> eframe::Result<()> {
         .position(|a| a == "--until")
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse::<f64>().ok());
+    // `--panels 11111`：5 个面板的开关掩码（截图用；正常跑由 eframe 的存储决定）
+    let panels_arg = args
+        .iter()
+        .position(|a| a == "--panels")
+        .and_then(|i| args.get(i + 1).cloned());
     let selftest = args.iter().position(|a| a == "--selftest");
     if let Some(i) = selftest {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let ctx = egui::Context::default();
         let font = install_cjk_font(&ctx);
         let mut app = App::new_dummy(oop, bare, load);
+        if let Some(m) = &panels_arg {
+            app.apply_panel_mask(m);
+        }
         app.until = until;
         // 中文字形是否真的进来：'中' 的宽度应接近整字宽（全角），而不是回退豆腐块的窄框。
         // egui 要跑过一帧才建立字体表，所以先空转一帧再查询。
@@ -2713,6 +2752,9 @@ fn main() -> eframe::Result<()> {
         if let Some((y, p)) = cam_arg {
             app.yaw = y.to_radians();
             app.pitch = p.to_radians();
+        }
+        if let Some(m) = &panels_arg {
+            app.apply_panel_mask(m);
         }
         app.shot = shot;
         app.shot_frames = shot_frames;
