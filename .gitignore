@@ -8,3 +8,4 @@ probe/
 .fixer_task/
 web/*.wasm
 web/skyhook_demo.html
+shot/

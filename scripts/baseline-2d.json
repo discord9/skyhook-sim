@@ -1507,14 +1507,14 @@
   },
   "note": "RFC-0002 2D \u56de\u5f52\u57fa\u7ebf\uff1aVec2\u2192Vec3 \u8fc1\u79fb\u524d\u540e\u5fc5\u987b\u9010\u4f4d\u4e00\u81f4",
   "sweep": [
-    "RDV_SWEEP offset_deg=-30.0 a_m=-402.076 evals=4 phase_deg=-0.0579 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.816 winch_mps=0.1763 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=-20.0 a_m=-231.534 evals=3 phase_deg=-0.0098 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.240 winch_mps=0.1063 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=-15.0 a_m=-158.321 evals=3 phase_deg=-0.0050 miss_m=0.000 along_m=-0.000 radial_m=-0.000 dv_ms=0.695 winch_mps=0.0750 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=15.0 a_m=60.268 evals=2 phase_deg=-0.0296 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=0.956 winch_mps=0.0490 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=18.0 a_m=61.382 evals=2 phase_deg=-0.0439 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.368 winch_mps=0.0558 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=20.0 a_m=60.330 evals=2 phase_deg=-0.0547 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=1.678 winch_mps=0.0598 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=22.0 a_m=57.928 evals=2 phase_deg=-0.0663 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.012 winch_mps=0.0636 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=25.0 a_m=51.973 evals=2 phase_deg=-0.0845 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=2.549 winch_mps=0.0686 slack_s=0.00 captured=1",
-    "RDV_SWEEP offset_deg=30.0 a_m=36.518 evals=2 phase_deg=-0.1150 miss_m=0.000 along_m=+0.000 radial_m=-0.000 dv_ms=3.504 winch_mps=0.0756 slack_s=0.00 captured=1"
+    "RDV_SWEEP offset_deg=-30.0 a_m=-402.076 evals=4 phase_deg=-0.0579 miss_m=0.000002290 along_m=-0.000002006 radial_m=+0.000001104 dv_ms=2.815752673 guide_dv_ms=0.015728681 winch_mps=0.1763 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=-20.0 a_m=-231.534 evals=3 phase_deg=-0.0098 miss_m=0.000000947 along_m=+0.000000895 radial_m=-0.000000309 dv_ms=1.240362110 guide_dv_ms=0.026420502 winch_mps=0.1063 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=-15.0 a_m=-158.321 evals=3 phase_deg=-0.0050 miss_m=0.000000219 along_m=+0.000000071 radial_m=-0.000000207 dv_ms=0.694518457 guide_dv_ms=0.004565602 winch_mps=0.0750 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=15.0 a_m=60.268 evals=2 phase_deg=-0.0296 miss_m=0.000000301 along_m=+0.000000028 radial_m=-0.000000300 dv_ms=0.955685507 guide_dv_ms=0.029278442 winch_mps=0.0490 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=18.0 a_m=61.382 evals=2 phase_deg=-0.0439 miss_m=0.000000998 along_m=-0.000000937 radial_m=-0.000000342 dv_ms=1.367554890 guide_dv_ms=0.028163524 winch_mps=0.0558 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=20.0 a_m=60.330 evals=2 phase_deg=-0.0547 miss_m=0.000001947 along_m=-0.000001930 radial_m=-0.000000256 dv_ms=1.677551003 guide_dv_ms=0.027963619 winch_mps=0.0598 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=22.0 a_m=57.928 evals=2 phase_deg=-0.0663 miss_m=0.000003139 along_m=-0.000003138 radial_m=-0.000000082 dv_ms=2.011768109 guide_dv_ms=0.029274265 winch_mps=0.0636 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=25.0 a_m=51.973 evals=2 phase_deg=-0.0845 miss_m=0.000005282 along_m=-0.000005247 radial_m=+0.000000611 dv_ms=2.549114811 guide_dv_ms=0.034524195 winch_mps=0.0686 slack_s=0.00 captured=1",
+    "RDV_SWEEP offset_deg=30.0 a_m=36.518 evals=2 phase_deg=-0.1150 miss_m=0.000008696 along_m=-0.000008623 radial_m=+0.000001130 dv_ms=3.503842639 guide_dv_ms=0.046867176 winch_mps=0.0756 slack_s=0.00 captured=1"
   ]
 }

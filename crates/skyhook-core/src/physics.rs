@@ -133,6 +133,69 @@ pub struct Skyhook {
     pub hub_thrust: Vec3,     // 主站外推力 (N) - 慢环控制量
     pub tip_thrust: Vec3,     // 末端微调推力 (N) - 快环控制量
     pub lorentz: Option<Lorentz>, // 电动力载荷（RFC-0002 §3 Phase C）；None = 无磁场、无电流
+    /// 自适应子步统计：`substeps[k]` = 用 n = 2^k 个子步积分的**外层步数**（k = 0..=5 ⇒
+    /// n = 1..32）。平滑场景里恒为 `substeps[0] == 总步数`、其余全 0 —— 那是"子步从未
+    /// 启用"的可观测证据（n = 1 走的路径与旧代码逐位相同）。
+    pub substeps: [u64; 6],
+}
+
+// ============================================================================================
+// 自适应子步：判据是**量**出来的，不是猜的
+// --------------------------------------------------------------------------------------------
+// 复现场景 `skyhook-desktop --selftest 400 --seq 1`（重复捕获/抛载）。在崩溃前后的每一步
+// 逐段/逐节点记下三个候选量，看哪个先到临界。失效发生在 t = 982.83 s（某节点 |v| = 95.2
+// km/s，质心仍然健康）；同一段窗口里的"起飞标志"是：t = 888.85 s 第 2 次抛载把末端打到
+// `release_payload` 的 1 kg 下限、t = 951.94 s 末端速度第一次越过 9.5 km/s（健康末端约
+// 9.06 km/s = 质心 7.5 + 自转 1.5）、t = 980.94 s 越过 20 km/s。
+//
+//   A. 相对法向速度 × dt / 原长  `max |ṡ|·dt/l0`（"一步走掉几成原长"）
+//      全程最大只有 **0.0304**；第一次超过 1e-2 已经是 t = 979.47 s —— 比起飞晚 27 s、
+//      比失效只早 3.4 s。它是纯运动学量（段在原长内摆动时天然很小），任何自然的 O(1)
+//      阈值它都够不着，只能事后报警。
+//   B. `|Δv| = |a|·dt` 对比局部波速 `c = sqrt(T/λ)`
+//      第一次越过 0.1 是 t = 888.86 s（与模态 CFL 同时），但是 **99.0 % 的步**里至少有一段
+//      处于松弛（T = 0 ⇒ c = 0 ⇒ 该比值恒为 ∞）：正常档只有 5e-4，松弛档直接发散，
+//      没法归一 —— 落到代码里等于"每步都触发"，不可用。
+//   C. 段力 `T / t_nominal`
+//      第一次 > 1 是 t = 898.82 s、> 1.5 是 975.26 s、> 3 是 979.46 s、> 50 才是失效那一步。
+//      而 1.5 倍是**正常操作**（捕获冲击实测峰值 358 kN / 227.4 kN = 1.58，绞盘死区就是
+//      1.08·t_nom），阈值一提上去（≥3）就只剩 3.4 s 预警，同样太晚。
+//
+// 真正在起飞**之前**就跨过物理边界的，是**最刚段的模态 CFL 数**。取段 i 的相对坐标
+//   `ξ = x_{i+1} − x_i` ⇒ `ξ̈ = −k·inv_m·ξ − c·inv_m·ξ̇`，`inv_m = 1/m_i + 1/m_{i+1}`，
+// 即模态频率 `ω_i = sqrt(k·inv_m)`、阻尼率 `γ_i = c·inv_m`。显式格式（速度 Verlet +
+// 显式阻尼）的线性稳定界是 `ω·dt < 2`、`γ·dt < 2`。实测：
+//
+//   t < 888.85 s（末端 4000 kg）：ω·dt = 0.0424、γ·dt = 0.0018 —— 完全健康；
+//   t ≥ 888.85 s（末端 1 kg）   ：ω·dt = **1.4145**、γ·dt = **2.0009**（越过 2）——
+//                                 两者当场贴到显式稳定边界上，比速度起飞早 63 s。
+//
+// 放大器是**阻尼支路**，不是弹簧：那 94 s 里第 9 段几何上一直松弛（d − l0 在 −8.6 km 到
+// −0.2 km 之间摆，99 % 的步 slack ≥ 1），`k(d−l0) < 0`，但 `T = max(0, k(d−l0) + c·ṡ)` 会被
+// `c·ṡ` 单独顶成正数：`c·ṡ = 200 × 16315 N ≈ 3.3e6 N`，作用在 1 kg 的末端节点上是
+// `3.3e6 m/s²`，半步就是 16 km/s —— 正好等于观测到的相对速度台阶（674 → 1766 → 4777 →
+// 13632 → 16315 → 30392 m/s，最后一跳 95.2 km/s）。所以单侧钳位**不能**让松弛段"变软"：
+// `γ·dt` 才是决定稳定性的那个数，判据必须对**所有段**取最大值，不能只挑拉紧的段。
+//
+// 阈值取显式极限（2）的 1/8 与 1/4，给单侧钳位、非线性与重力梯度留余量。既有场景的最刚段
+// 是"内部节点—内部节点"（各 2.22 t → ω·dt = 0.0424、γ·dt = 0.0018），与阈值差 5.9 倍 /
+// 280 倍；末端节点的质量只有 5000 / 7000 kg 两种取值（捕获 +2000、抛载 −2000），
+// 那两档的末端段更软（ω·dt ≤ 0.036）。所以 **n = 1 是结构性的**，不靠数值巧合：
+// 判据只依赖 (k, c, 各节点质量)，与状态无关，而 k / c 是常数。
+// ============================================================================================
+
+/// 模态 CFL 上限：`ω·dt ≤ 1/8 × 2`（弹簧支路）
+const CFL_OMEGA: f64 = 0.25;
+/// 阻尼 CFL 上限：`γ·dt ≤ 1/4 × 2`（阻尼支路，崩溃的实际驱动项）
+const CFL_DAMP: f64 = 0.5;
+/// 子步数上限（2 的幂，最大 32）
+const MAX_SUBSTEPS: usize = 32;
+
+/// `SKYHOOK_SUBSTEP_LOG=1` 时，每次启用子步在 stderr 打一行（验收报告用它逐场景计数；
+/// `n = 1` 时一个字节都不打，所以"平滑场景零行"本身就是证据）。只读环境一次。
+fn substep_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("SKYHOOK_SUBSTEP_LOG"), Ok(v) if v == "1"))
 }
 
 impl Skyhook {
@@ -224,6 +287,7 @@ impl Skyhook {
             hub_thrust: Vec3::default(),
             tip_thrust: Vec3::default(),
             lorentz: None, // 默认没有电动力：既有场景的加速度序列逐位不变
+            substeps: [0; 6],
         };
         sim.compute_accelerations();
         sim
@@ -339,10 +403,90 @@ impl Skyhook {
         f
     }
 
-    /// Velocity Verlet 辛积分 + 浮动原点重定位
-    pub fn step(&mut self, dt: f64) {
+    /// 最刚段的两个模态 CFL **比**：`(ω·dt / CFL_OMEGA)²` 与 `γ·dt / CFL_DAMP`。
+    ///
+    /// 不取平方根、每个节点只做一次倒数（`1/m_i` 在相邻两段之间复用）：这是每个物理步都要
+    /// 走的路径，2.5 Ms 步的长跑里它必须是几十个周期，不能是几百个。
+    /// 判据本体是 `二者 ≤ n`（见 `substep_count`），与 `ω·dt ≤ CFL_OMEGA·n 且 γ·dt ≤
+    /// CFL_DAMP·n` 等价。
+    #[inline]
+    fn cfl_ratios(&self, dt: f64) -> (f64, f64) {
         let n = self.rel_pos.len();
+        let c2 = CFL_OMEGA * CFL_OMEGA;
+        let (mut om2, mut gm) = (0.0f64, 0.0f64);
+        let mut r_prev = 1.0 / self.mass[0];
+        for i in 0..(n - 1) {
+            let r_next = 1.0 / self.mass[i + 1];
+            let inv_m = r_prev + r_next;
+            om2 = om2.max(self.k * inv_m * dt * dt / c2);
+            gm = gm.max(self.c * inv_m * dt / CFL_DAMP);
+            r_prev = r_next;
+        }
+        (om2, gm)
+    }
 
+    /// 本步需要的子步数：1, 2, 4, 8, 16, 32 里**够用的最小那个**。
+    ///
+    /// 判据是 `ω·dt/n ≤ CFL_OMEGA 且 γ·dt/n ≤ CFL_DAMP`；n 取 2 的幂 ⇒ `dt/n` 是精确的
+    /// 二进制数，`n` 个 `dt/n` 相加逐位等于 `dt`（时间轴不会因为子步而漂）。
+    /// 判据只看 (k, c, 各节点质量)，与状态无关：`k`、`c` 是常数，质量只在捕获/抛载时变，
+    /// 所以"平滑场景永远 n = 1"是结构性的，不依赖任何数值巧合。
+    fn substep_count(&self, dt: f64) -> usize {
+        // 快路径（平滑场景走的就是这条，每步 1 次除法 + O(n) 比较）：由
+        // `inv_m = 1/m_i + 1/m_{i+1} ≤ 2/m_min`（**上界**，`m_min` 是最轻的节点）可知，
+        // 只要按 `m_min` 算出来的 CFL 比都 ≤ 1，那么**每一段**都 ≤ 1 —— 直接 n = 1。
+        // 上界成立 ⇒ 结论可靠（不会漏报）；不成立时再逐段精确算（罕见）。
+        let mut m_min = f64::INFINITY;
+        for &m in &self.mass {
+            if m < m_min {
+                m_min = m;
+            }
+        }
+        let fast_ok = 2.0 * self.k * dt * dt / (CFL_OMEGA * CFL_OMEGA * m_min) <= 1.0
+            && 2.0 * self.c * dt / (CFL_DAMP * m_min) <= 1.0;
+        if fast_ok {
+            return 1;
+        }
+        let (om2, gm) = self.cfl_ratios(dt);
+        let need = om2.sqrt().max(gm);
+        let mut n = 1usize;
+        while n < MAX_SUBSTEPS && need > n as f64 {
+            n *= 2;
+        }
+        n
+    }
+
+    /// 一步推进：默认就是一次 `integrate(dt)`（与旧代码逐位相同）；
+    /// 只有当最刚模态的 CFL 数越过阈值时，才把它切成 n 个等长子步。
+    pub fn step(&mut self, dt: f64) {
+        let n_sub = self.substep_count(dt);
+        // 统计柱：index = log2(n)。n = 1 时只有 [0] 上涨，其余五格在平滑场景里恒为 0。
+        self.substeps[(n_sub.trailing_zeros() as usize).min(5)] += 1;
+        if n_sub == 1 {
+            // 逐位不变的路径：参数就是 dt 本身（不是 dt/1），浮点运算序列一个不差
+            self.integrate(dt);
+            return;
+        }
+        if substep_log_enabled() {
+            // 只有真要打日志时才把 ω·dt 与 γ·dt 还原出来（路径上没什么开销）
+            let (om2, gm) = self.cfl_ratios(dt);
+            eprintln!(
+                "SUBSTEP n={} dt_sub={:.6e} omega_dt={:.6} cfl_damp={:.6}",
+                n_sub,
+                dt / n_sub as f64,
+                om2.sqrt() * CFL_OMEGA,
+                gm * CFL_DAMP
+            );
+        }
+        let h = dt / n_sub as f64;
+        for _ in 0..n_sub {
+            self.integrate(h);
+        }
+    }
+
+    /// Velocity Verlet 辛积分 + 浮动原点重定位（一个物理子步）
+    fn integrate(&mut self, dt: f64) {
+        let n = self.rel_pos.len();
         // 1. 半步速度更新 & 位置更新
         for i in 0..n {
             self.vel[i] = self.vel[i].add(self.acc[i].scale(0.5 * dt));

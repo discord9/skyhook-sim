@@ -49,6 +49,10 @@ const TPITCH_DEFAULT: f64 = 0.6154797086703873;
 /// 是常数 ⇒ 永不随帧缩放；画幅足以容下整段运行的摆动，不会把带子/茎画出面板。
 const NOM_Y_M: f64 = 150.0;
 const NOM_Z_M: f64 = 45.0;
+/// 画幅用的**名义弦长**（100 km）。轴的长度、刻度的位置只由它决定，不用实测弦长——
+/// 实测弦长会随张力和呼吸模态伸缩（±10 m 量级），用它定画幅会让整根轴和所有刻度数字
+/// 每帧跟着抖零点几个像素。真值仍然印在数字和标题里（弦 ≈ 100 km）。
+const NOM_CHORD_M: f64 = 100_000.0;
 /// 频谱：中点节点的弦去趋势面外挠曲 `flex_mid`（RFC-0002 §3 Phase B 的定义），
 /// **每 100 个物理步（= 1.0 s 仿真时间）采一个点**，与倍速/帧率无关。
 /// 4096 点 ⇒ 0.244 mHz 分辨率、0 … 500 mHz 量程（Nyquist = 0.5 Hz）。
@@ -1445,6 +1449,18 @@ impl App {
             self.tyaw = TYAW_DEFAULT;
             self.tpitch = TPITCH_DEFAULT;
         }
+        // 逐段张力搬进 tooltip（曲线上不再写 kN：那个位置的读者要的是偏离，不是张力）
+        let mut ten_tip = String::from("逐段张力（曲线颜色 = T/T_nom：灰 < 0.2 · 绿 0.2–1.3 · 红 > 1.3）");
+        for i in 0..SEGS {
+            let ratio = if s.t_nom > 0.0 { s.ten[i] / s.t_nom } else { 0.0 };
+            ten_tip.push_str(&format!(
+                "\n段 {}：T = {:.1} kN（{:.2} T_nom）",
+                i + 1,
+                s.ten[i] / 1e3,
+                ratio
+            ));
+        }
+        let _ = resp.clone().on_hover_text(ten_tip);
         let (tyaw, tpitch) = (self.tyaw, self.tpitch);
 
         // 弦对齐：把主站->末端旋转到水平，得到每个节点的 (沿弦米数, 面内法向米数)
@@ -1472,7 +1488,7 @@ impl App {
         let mut bb = egui::Rect::NOTHING;
         for r in [
             Vec3::default(),
-            world(chord, 0.0, 0.0),
+            world(NOM_CHORD_M, 0.0, 0.0),
             // Y / Z 取**对称**名义幅：两端都要挂真实刻度数字（±100 m / ±30 m），
             // 只留正方向的话负端标签会落到画幅外面。
             world(0.0, NOM_Y_M, 0.0),
@@ -1534,9 +1550,12 @@ impl App {
         // 轴标题 / 刻度数字都走这一个口子：先按对齐算出贴图框，再整体挪回面板内
         // （上一版标签直接落在画幅外面，被面板边缘连曲线一起切掉了）
         let mut used: Vec<egui::Rect> = Vec::new();
-        // 返回 false = 已被先画的标签占了位置（这种就不画，宁可少一个数字也不叠字）
-        let mut label = |pos: egui::Pos2, align: egui::Align2, txt: String| -> bool {
-            let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), label_col);
+        // 算好的文字统一压到队列里、**函数末尾再画**：带子/曲线是半透明的，字压在下面会发暗。
+        let mut late: Vec<(egui::Pos2, std::sync::Arc<egui::Galley>, egui::Color32)> = Vec::new();
+        // 位置 = 调用方给的锚点（只由画幅决定，绝不看当前数据）+ 对齐方式；
+        // 返回 false = 已被先算的标签占了位置 —— 撞车只会"少一个"，绝不会"挪一下"。
+        let mut label = |pos: egui::Pos2, align: egui::Align2, txt: String, col: egui::Color32| -> bool {
+            let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), col);
             let r = align.anchor_size(pos, gal.size());
             let dx = (rect.left() + 2.0 - r.min.x).max(0.0) - (r.max.x - (rect.right() - 2.0)).max(0.0);
             let dy = (rect.top() + 2.0 - r.min.y).max(0.0) - (r.max.y - (rect.bottom() - 2.0)).max(0.0);
@@ -1546,11 +1565,11 @@ impl App {
                 return false;
             }
             used.push(box_);
-            p.galley(at, gal, label_col);
+            late.push((at, gal, col));
             true
         };
         // 三根轴：X 从 0 到弦长；Y / Z 对称到 ±名义幅（± 两端的数字才都在画幅里）
-        let x_end = to_px(chord, 0.0, 0.0);
+        let x_end = to_px(NOM_CHORD_M, 0.0, 0.0);
         let y_end = to_px(0.0, NOM_Y_M, 0.0);
         let y_neg = to_px(0.0, -NOM_Y_M, 0.0);
         let z_end = to_px(0.0, 0.0, NOM_Z_M);
@@ -1575,6 +1594,7 @@ impl App {
             x_end + xd * 9.0,
             egui::Align2::LEFT_TOP,
             format!("X 弦 {:.0} km（真实）", chord / 1e3),
+            label_col,
         );
         label(
             y_end + yd * 7.0,
@@ -1585,11 +1605,13 @@ impl App {
             } else {
                 format!("Y ×{:.0}", Y_EXAG)
             },
+            label_col,
         );
         label(
             z_end + zd * 7.0,
             egui::Align2::CENTER_BOTTOM,
             format!("Z 面外 ×{:.0}", Z_EXAG),
+            label_col,
         );
         // Z：±30 m —— 永远画（窄画幅下也不许丢）
         for v in [30.0f64, -30.0] {
@@ -1599,37 +1621,59 @@ impl App {
                 at + egui::vec2(7.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+                label_col,
             );
         }
-        // X：0 / 25 / 50 / 75 / 100 km —— 位置是弦的四等分，数字是真实千米数。
-        // 填充带（弦↔系绳）整个落在弦的一侧，数字必须绕到带子的**另一侧**才不会被埋进去：
-        // 偏移量 = 该处带子宽度 + 10 px，方向按偏离的符号定。
+        // X：0 / 25 / 50 / 75 / 100 km —— 位置只由"弦的四等分 + 轴下方固定的 7 px"决定，
+        // **绝不再看当前数据**：上一版按带子宽度推偏移，数字就跟着绳子的振荡一起抖。
+        // 曲线压过来就让它压（带子是半透明的，两边都看得见）；挤不下只会"不画"，不会"挪位"。
         // 两端（0 / 100 km）永远画，中间三个只在画幅够宽时画。
-        let dir = if nodes[NODES / 2].1 < 0.0 { 1.0f32 } else { -1.0f32 };
-        for k in [0usize, 4, 1, 2, 3] {
-            if !roomy && k != 0 && k != 4 {
-                continue; // 窄画幅只标 0 与 100 km
-            }
+        for k in [0usize, 4] {
             let f = k as f64 / 4.0;
             let at = origin + (x_end - origin) * f as f32;
             tick(at, xd);
-            let s = (f * SEGS as f64).clamp(0.0, SEGS as f64);
-            let i0 = (s.floor() as usize).min(SEGS - 1);
-            let fr = s - i0 as f64;
-            let y_m = nodes[i0].1 * (1.0 - fr) + nodes[i0 + 1].1 * fr;
-            let off = (y_m.abs() * Y_EXAG * scale) as f32 + 10.0;
-            let align = if dir > 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_BOTTOM };
-            label(at + nx * (off * dir), align, format!("{:.0} km", chord * f / 1e3));
+            label(at + nx * 7.0, egui::Align2::LEFT_TOP, format!("{:.0} km", chord * f / 1e3), label_col);
         }
-        // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）—— 排在 Z 和 X 端点之后，挤不下就让位
+        // ---- 每个茎的偏离量（米）：节点到弦的 3D 距离，就是这个视口要回答的那个问题。
+        // 排在 X 的两端之后、Y 和 X 中间刻度之前：挤的时候先丢的永远是中间刻度，不是它。
+        // 偏移是**固定的屏幕常数**：奇节点挂下方（+5,-1，向下排）、偶节点挂上方（+5,+1，向上排）。
+        // 相邻节点的字因此隔着整段弦高在上下两条带上，1…9 全部标得下，也不用缩字号；
+        // 只有锚点跟着节点走，偏移永不重算。峰值节点若不是奇数也被标出来，
+        // 这样左下角的"最大偏离"一定能对上某个标签。
+        for i in 1..NODES - 1 {
+            let d = nodes[i].1.hypot(dev_z[i]);
+            let txt = if d < 100.0 {
+                format!("{d:.1} m")
+            } else {
+                format!("{d:.0} m")
+            };
+            // ±14 px：字的框高 13 px，上下两档因此永远不叠（相邻节点的高差再小也一样）
+            let (off, align) = if i % 2 == 1 {
+                (egui::vec2(5.0, 14.0), egui::Align2::LEFT_TOP)
+            } else {
+                (egui::vec2(5.0, -14.0), egui::Align2::LEFT_BOTTOM)
+            };
+            label(poly[i] + off, align, txt, egui::Color32::from_rgb(205, 220, 235));
+        }
+        // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）—— 固定挂在 Y 轴左下 7 px
         for v in [100.0f64, -100.0] {
             let at = to_px(0.0, v, 0.0);
             tick(at, yd);
             label(
-                at + ny * 14.0,
+                at + ny * 7.0,
                 egui::Align2::RIGHT_CENTER,
                 format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+                label_col,
             );
+        }
+        // X 的中间三档（25 / 50 / 75 km）：只在画幅够宽时画，而且排在最后 —— 挤就挤它
+        if roomy {
+            for k in [1usize, 2, 3] {
+                let f = k as f64 / 4.0;
+                let at = origin + (x_end - origin) * f as f32;
+                tick(at, xd);
+                label(at + nx * 7.0, egui::Align2::LEFT_TOP, format!("{:.0} km", chord * f / 1e3), label_col);
+            }
         }
 
         // ---- 两条阴影投影（x-y 平面、x-z 平面）：细而暗，压在填充带与茎下面
@@ -1668,15 +1712,9 @@ impl App {
         let chord_mid = chord_pts[0] + (chord_pts[NODES - 1] - chord_pts[0]) * 0.5;
         let cdir = (chord_pts[NODES - 1] - chord_pts[0]).normalized();
         let cnorm = egui::vec2(-cdir.y, cdir.x);
-        // 标签放在带子的**反侧**：先看系绳中段在中线的哪一边
-        let side = (poly[NODES / 2] - chord_pts[NODES / 2]).dot(cnorm);
-        let (off, align) = if side >= 0.0 {
-            (-12.0, egui::Align2::CENTER_BOTTOM)
-        } else {
-            (12.0, egui::Align2::CENTER_TOP)
-        };
-        p.text(chord_mid + cnorm * off, align, "弦（未变形）",
-               egui::FontId::monospace(10.0), chord_col);
+        // 标签固定在弦中线的同一侧（-12 px）：**不按数据换边**，否则它会跟着振荡左右跳
+        label(chord_mid + cnorm * -12.0, egui::Align2::CENTER_BOTTOM,
+              "弦（未变形）".to_string(), chord_col);
 
         // ---- 系绳本体：按 T/T_nom 上色，远→近排序后用画家顺序画
         let color_of = |i: usize| {
@@ -1702,21 +1740,13 @@ impl App {
         for (_, a, b, i) in &segs {
             p.line_segment([*a, *b], egui::Stroke::new(2.0_f32, color_of(*i)));
         }
-        // 每两段标一次 kN（真实张力，不是像素）。会和轴标题/刻度数字压在一起的那些就不画：
-        // 窄窗口下画幅只有 ~150 px，宁可少几个数字，也不要糊成一团。
-        for i in (0..SEGS).step_by(2) {
-            let txt = format!("{:.0}", s.ten[i] / 1e3);
-            let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), egui::Color32::from_rgb(190, 210, 230));
-            let at = poly[i] + (poly[i + 1] - poly[i]) * 0.5 + egui::vec2(0.0, -6.0);
-            let r = egui::Align2::CENTER_BOTTOM.anchor_size(at, gal.size());
-            if used.iter().any(|u: &egui::Rect| u.expand(1.0).intersects(r)) {
-                continue;
-            }
-            p.galley(r.min, gal, egui::Color32::from_rgb(190, 210, 230));
-        }
         p.circle_filled(origin, 4.0, egui::Color32::from_rgb(255, 220, 90));
         p.circle_filled(poly[NODES - 1], 3.5, egui::Color32::from_rgb(90, 220, 140));
 
+        // ---- 标签统一最后画（曲线/带子之上，不会被半透明填充压暗）
+        for (at, gal, col) in late {
+            p.galley(at, gal, col);
+        }
         // ---- 左下角数值块：真实米数 + 峰值偏离 + 轴因子 + 相机
         let max_y = nodes.iter().fold(0.0f64, |m, &(_, y)| m.max(y.abs()));
         let max_z = dev_z.iter().fold(0.0f64, |m, q| m.max(q.abs()));
@@ -1726,7 +1756,7 @@ impl App {
                    "面内 dev max|y| = {:.1} m（画面 ×{:.0}）\n\
                     面外 dev max|z| = {:.3} m（画面 ×{:.0}）\n\
                     最大偏离 = {:.1} m（弦到系绳的 3D 距离，填充带 = 积分）\n\
-                    细线 = x-y / x-z 投影 · 绿/红 = T/T_nom\n\
+                    茎 = 节点偏离（1..9，奇下偶上）· 颜色 = T/T_nom（张力见悬停）\n\
                     yaw {:+.0}° pitch {:+.0}° · 拖拽旋转 / 双击回等轴测",
                    max_y, Y_EXAG, max_z, Z_EXAG, max_dev,
                    tyaw.to_degrees(), tpitch.to_degrees()
@@ -1778,33 +1808,90 @@ impl App {
         // 于是四块并排就会互相压住
         let w = size.x.max(60.0);
         let h = size.y.max(10.0);
-        let (outer, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+        let (outer, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
         let rect = outer.shrink2(egui::vec2(3.0, 3.0));
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 2.0, egui::Color32::from_rgb(8, 12, 21));
         let dim = egui::Color32::from_rgb(120, 140, 170);
-        // 说明文字带一块底色 chip：曲线从文字下面穿过时也读得清
-        let chip_col = egui::Color32::from_rgba_unmultiplied(8, 12, 21, 190); // ~75% 不透明
-        let chip = |pos: egui::Pos2, text: String, col: egui::Color32| {
-            let galley = p.layout_no_wrap(text, egui::FontId::monospace(10.0), col);
-            let r = egui::Rect::from_min_size(pos, galley.size());
-            p.rect_filled(r.expand(2.0), 2.0, chip_col);
-            p.galley(r.min, galley, col);
-        };
         if idx == 3 {
+            // 频谱只留两行字（标题行 + 读数行），被删掉的说明全进 tooltip
+            let sp = &self.sim.spec;
+            let excited = sp.max_out > 1e-6;
+            let out_txt = if excited {
+                format!(
+                    "面外峰 {:.2} mHz ({:.0} s)，峰幅 ≈ {:.2} m",
+                    sp.peaks_out[0].0, sp.peaks_out[0].1, sp.amp_out
+                )
+            } else {
+                "面外恒为零（面外未受激）".to_string()
+            };
+            let _ = resp.on_hover_text(format!(
+                "中点有符号弦残差的 FFT（面内 / 面外）\n\
+                 面内峰 {:.2} mHz ({:.0} s)，峰幅 ≈ {:.2} m\n\
+                 {}\n\
+                 参考虚线：自转 {:.2} mHz ({:.0} s) · Phase B 裸系绳 178 s（{:.2} mHz）\n\
+                 量程 0–50 mHz · 1 s 采样（每 100 个物理步 = 1 s 仿真时间，与倍速无关）· 4096 点 · 分辨率 {:.3} mHz\n\
+                 轴向呼吸模态（~13 s / 77 mHz）是纵向的，两条横向通道里都没有——看 T_hub 那条曲线的振荡",
+                sp.peaks_in[0].0,
+                sp.peaks_in[0].1,
+                sp.amp_in,
+                out_txt,
+                F_ROT_MHZ,
+                1e3 / F_ROT_MHZ,
+                F_FLEX_MHZ,
+                1e3 / FFT_N as f64,
+            ));
             self.spectrum_panel(rect, ui.painter_at(rect));
             return;
         }
-        if self.hist.len() < 2 {
-            p.text(rect.center(), egui::Align2::CENTER_CENTER, "等待采样…",
-                   egui::FontId::monospace(11.0), egui::Color32::from_rgb(120, 140, 170));
-            return;
-        }
-        let top = rect.top();
-        let h = (rect.height() - 13.0).max(20.0);
         let color = [egui::Color32::from_rgb(255, 170, 60),
                      egui::Color32::from_rgb(90, 210, 130),
                      egui::Color32::from_rgb(120, 170, 255)][idx];
+        // ---- 表头只有一行：左 = 名字，右 = 当前值（量程、参考值、读法都进 tooltip）
+        let top = rect.top();
+        let (name, cur, note) = match idx {
+            0 => (
+                "T_hub (kN)",
+                s.t_hub / 1e3,
+                format!(
+                    "主站张力（标称 t_nom {:.1} kN = 那条虚线）· ≥ t_nom 绞盘放绳卸力，< t_nom 有松弛风险",
+                    s.t_nom / 1e3
+                ),
+            ),
+            1 => (
+                "L0 (m)",
+                s.l0,
+                format!(
+                    "段 0 原长（绞盘放缆量；参考 L0_ref {:.2} m = 那条虚线）· 抬高 = 放缆，回落 = 小脑收回",
+                    s.l0_ref
+                ),
+            ),
+            _ => (
+                "e",
+                s.ecc,
+                "质心偏心率 · 0 = 圆轨道；捕获/抛载各是一次冲量，会把它顶上去，大脑用 −k_e·e·r̂ 压回 0"
+                    .to_string(),
+            ),
+        };
+        let cur_txt = if cur.is_finite() {
+            match idx {
+                0 => format!("{cur:.1}"),
+                1 => format!("{cur:.2}"),
+                _ => format!("{cur:.5}"),
+            }
+        } else {
+            "—".to_string()
+        };
+        p.text(egui::pos2(rect.left() + 8.0, top + 2.0), egui::Align2::LEFT_TOP, name,
+               egui::FontId::monospace(10.0), egui::Color32::from_rgb(160, 180, 205));
+        p.text(egui::pos2(rect.right() - 8.0, top + 2.0), egui::Align2::RIGHT_TOP, cur_txt,
+               egui::FontId::monospace(10.0), color);
+        if self.hist.len() < 2 {
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "等待采样…",
+                   egui::FontId::monospace(11.0), egui::Color32::from_rgb(120, 140, 170));
+            let _ = resp.on_hover_text(note);
+            return;
+        }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for r in &self.hist {
@@ -1817,15 +1904,19 @@ impl App {
             hi = hi.max(v);
         }
         if !(hi > lo) {
+            let _ = resp.on_hover_text(note);
             return;
         }
         let n = self.hist.len();
-        // 左侧刻度栏：min / mid / max 三个**真实数值**贴在左边缘，曲线从刻度栏右边开始
-        // （留 44 px 给 "9988.63" 这种六位数字，不然曲线会从数字上穿过去）
+        // 表头 16 px + 页脚 13 px，剩下全是曲线（面板是图，不是报告）
         const GUTTER: f32 = 46.0;
         let plot_l = rect.left() + GUTTER;
         let plot_r = rect.right() - 8.0;
-        let y_of = |v: f64| top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+        let plot_top = top + 16.0;
+        let plot_bot = (rect.bottom() - 13.0).max(plot_top + 10.0);
+        let ph = plot_bot - plot_top;
+        // 左侧刻度栏：min / mid / max 三个**真实数值**贴在左边缘，曲线从刻度栏右边开始
+        let y_of = |v: f64| plot_top + 3.0 + (ph - 6.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
         let mid = 0.5 * (lo + hi);
         let dec = if hi - lo < 0.01 { 4 } else if hi - lo < 10.0 { 2 } else { 1 };
         for (v, align) in [
@@ -1865,8 +1956,8 @@ impl App {
                 egui::pos2(x, y)
             })
             .collect();
-        // 参考虚线：T_hub 对 t_nom、L0 对 l0_ref。只在面板自己的量程里画，
-        // 超范围就贴到边上并写成"（超出量程）"，绝不静默丢掉。
+        // 参考虚线：T_hub 对 t_nom、L0 对 l0_ref。超范围就贴到边上（灰色），绝不静默丢掉。
+        // 文字标签放不下就不画——它的内容在 tooltip 里。
         let reference = match idx {
             0 => Some((s.t_nom / 1e3, format!("t_nom {:.1}", s.t_nom / 1e3), egui::Color32::from_rgb(150, 120, 60))),
             1 => Some((s.l0_ref, format!("L0_ref {:.2}", s.l0_ref), egui::Color32::from_rgb(70, 130, 95))),
@@ -1875,11 +1966,11 @@ impl App {
         if let Some((v, label, col)) = reference {
             let inside = v >= lo && v <= hi;
             let y = if v > hi {
-                top + 5.0
+                plot_top + 3.0
             } else if v < lo {
-                top + h - 6.0
+                plot_bot - 3.0
             } else {
-                top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32)
+                y_of(v)
             };
             let col = if inside { col } else { egui::Color32::from_rgb(92, 92, 92) };
             let x_end = plot_r;
@@ -1891,41 +1982,39 @@ impl App {
                 );
                 x += 9.0;
             }
-            let txt = if inside { label } else { format!("{label}（超出量程）") };
-            let w = p.layout_no_wrap(txt.clone(), egui::FontId::monospace(10.0), col).size().x;
-            chip(egui::pos2(x_end - w, y - 13.0), txt, col);
+            // 7 px 小标签贴在线的右端；曲线正好从那儿过就不画（内容在 tooltip 里）
+            let ly = (y - 2.0).clamp(plot_top + 8.0, plot_bot - 1.0);
+            let near_curve = pts
+                .iter()
+                .any(|q| (q.x - (plot_r - 24.0)).abs() < 30.0 && (q.y - y).abs() < 9.0);
+            if inside && !near_curve {
+                p.text(egui::pos2(plot_r - 2.0, ly), egui::Align2::RIGHT_BOTTOM, label,
+                       egui::FontId::monospace(7.0), col);
+            }
         }
         p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
-        let (name, hint) = [
-            ("T_hub (kN) 主站张力", "  ≥t_nom 绞盘放绳卸力 / <t_nom 有松弛风险"),
-            ("L0 (m) 段 0 原长（绞盘放缆量）", "  抬高 = 放缆，回落 = 小脑收回"),
-            ("e 偏心率", "  0 = 圆轨道；捕获会跳一档，大脑负责把它压回去"),
-        ][idx];
-        // 窄面板（四块并排时只有 ~200 pt）用短版说明，别让 chip 被面板边缘切掉
-        let narrow = rect.width() < 560.0;
-        // 量程数字已经贴在左边缘了，说明行只留名字与读法
-        let cap = if narrow {
-            name.to_string()
-        } else {
-            format!("{name}{hint}")
-        };
-        let w = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
-        chip(egui::pos2(rect.right() - 8.0 - w.min(rect.width() - 16.0), top + 3.0), cap,
-             egui::Color32::from_rgb(150, 170, 200));
         // 横轴就是历史环里那些样本的**仿真时间**（不是墙钟）
         let (t0, t1) = (self.hist[0].0, self.hist[n - 1].0);
-        let foot = if narrow {
+        let foot = if rect.width() < 560.0 {
             format!("t = {t0:.0} … {t1:.0} s（最近 {n} 帧）")
         } else {
-            format!("独立自动量程（高度不可跨条比较）· t = {t0:.1} … {t1:.1} s（最近 {n} 帧，仿真时间）")
+            format!("独立自动量程 · t = {t0:.1} … {t1:.1} s（最近 {n} 帧，仿真时间）")
         };
         // 页脚从刻度栏右边起：不然会压到左下角那个 min 数字
         p.text(egui::pos2(plot_l, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
                foot, egui::FontId::monospace(9.0), dim);
+        let _ = resp.on_hover_text(format!(
+            "{note}\n满量程 {lo:.3} … {hi:.3}（独立自动量程，高度不可跨条比较）\n\
+             横轴 = 最近 {n} 帧的仿真时间 t = {t0:.1} … {t1:.1} s（不是墙钟）· 虚线 = 量程中点"
+        ));
     }
 
     /// 频谱面板：中点挠曲 flex_rms 的 4096 点 FFT（1 s 采样、Hann 窗、手写 radix-2）。
     /// 只在缓冲前进过之后重算一次，不是每帧都算。
+    ///
+    /// 版面上它**只是一张图**：两行文字（标题行 + 读数行），其余全是曲线。
+    /// 参考虚线（自转 2.39 mHz / Phase B 裸系绳 5.60 mHz）留着，但它们的名字、采样率、
+    /// 分辨率这些说明都搬进了面板的 tooltip（见 `chart_panel` 里 idx == 3 的那支）。
     fn spectrum_panel(&mut self, rect: egui::Rect, p: egui::Painter) {
         let dim = egui::Color32::from_rgb(120, 140, 170);
         let chip_col = egui::Color32::from_rgba_unmultiplied(8, 12, 21, 190);
@@ -1938,30 +2027,47 @@ impl App {
         if self.sim.spec.dirty {
             self.sim.spec.recompute();
         }
-        // 文本超宽就逐字截断（CJK 也照截）：版面里绝不出现"字被面板边缘切掉"的样子
-        let fit = |txt: &str, font: egui::FontId, maxw: f32| -> String {
-            if p.layout_no_wrap(txt.to_string(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
-                return txt.to_string();
-            }
-            let mut cs: Vec<char> = txt.chars().collect();
-            while !cs.is_empty() {
-                cs.pop();
-                let cand: String = cs.iter().chain(std::iter::once(&'…')).collect();
-                if p.layout_no_wrap(cand.clone(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
-                    return cand;
-                }
-            }
-            "…".to_string()
-        };
         let x0 = rect.left() + 8.0;
         let x1 = rect.right() - 8.0;
-        // 顶部三行（标题 / 面内峰 / 面外峰）+ 两行小字参考；面板太矮就把参考行丢掉，
-        // 而不是让它们压到曲线上（这是上一版的毛病）。
-        let narrow = rect.width() < 560.0;
-        let y1 = rect.bottom() - 16.0;
-        let y0 = if y1 - (rect.top() + 68.0) >= 30.0 { rect.top() + 68.0 } else { rect.top() + 46.0 };
-        let show_refs = y0 > rect.top() + 47.0;
+        // 两行字（各 13 px），下面整块归曲线
+        let y0 = rect.top() + 30.0;
+        let y1 = (rect.bottom() - 4.0).max(y0 + 12.0);
+        let col_in = egui::Color32::from_rgb(120, 200, 255); // 面内
+        let col_out = egui::Color32::from_rgb(180, 140, 255); // 面外
         let f_to_x = |f_mhz: f64| x0 + (x1 - x0) * (f_mhz / 50.0) as f32; // 0..50 mHz
+
+        // ---- 第 1 行：标题 + 图例（同一行，标题截断到图例左边，绝不互相覆盖）
+        let legend_w = 78.0;
+        let cap = fit_text(&p, "频谱 0–50 mHz", egui::FontId::monospace(10.0),
+                           (x1 - legend_w - 6.0) - x0);
+        let cw = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), dim).size().x;
+        chip(egui::pos2(x0, rect.top() + 2.0), cap, dim);
+        let lx = (x1 - legend_w).max(x0 + cw + 8.0);
+        p.circle_filled(egui::pos2(lx + 4.0, rect.top() + 8.0), 3.0, col_in);
+        p.text(egui::pos2(lx + 10.0, rect.top() + 3.0), egui::Align2::LEFT_TOP, "面内",
+               egui::FontId::monospace(10.0), col_in);
+        p.circle_filled(egui::pos2(lx + 44.0, rect.top() + 8.0), 3.0, col_out);
+        p.text(egui::pos2(lx + 50.0, rect.top() + 3.0), egui::Align2::LEFT_TOP, "面外",
+               egui::FontId::monospace(10.0), col_out);
+
+        // ---- 第 2 行：读数（一句），面外没受激就写"未受激"
+        let (fi1, ti1) = self.sim.spec.peaks_in[0];
+        let (fo1, to1) = self.sim.spec.peaks_out[0];
+        let excited = self.sim.spec.max_out > 1e-6;
+        let txt_in = format!("面内 {fi1:.2} mHz ({ti1:.0} s)");
+        let gal_in = p.layout_no_wrap(txt_in.clone(), egui::FontId::monospace(10.0), col_in);
+        p.galley(egui::pos2(x0, rect.top() + 15.0), gal_in.clone(), col_in);
+        let xo = x0 + gal_in.size().x + 14.0;
+        let (txt_out, col_use) = if excited {
+            (format!("面外 {fo1:.2} mHz ({to1:.0} s)"), col_out)
+        } else {
+            ("面外 未受激".to_string(), egui::Color32::from_rgb(140, 150, 170))
+        };
+        let txt_out = fit_text(&p, &txt_out, egui::FontId::monospace(10.0), (x1 - xo).max(24.0));
+        p.text(egui::pos2(xo, rect.top() + 15.0), egui::Align2::LEFT_TOP, txt_out,
+               egui::FontId::monospace(10.0), col_use);
+
+        // ---- 曲线：0..50 mHz，底边一条轴线 + 10 mHz 刻度
         p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)],
                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
         for f in [10.0, 20.0, 30.0, 40.0, 50.0] {
@@ -1969,8 +2075,6 @@ impl App {
             p.line_segment([egui::pos2(x, y1 - 3.0), egui::pos2(x, y1)],
                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
         }
-        let col_in = egui::Color32::from_rgb(120, 200, 255); // 面内
-        let col_out = egui::Color32::from_rgb(180, 140, 255); // 面外
         for (mag, col) in [(&self.sim.spec.mag_in, col_in), (&self.sim.spec.mag_out, col_out)] {
             let n = mag.len().max(2);
             let pts: Vec<egui::Pos2> = (0..n)
@@ -1981,11 +2085,11 @@ impl App {
                 .collect();
             p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, col)));
         }
-        // 已知频率的竖直虚线（标签不在这里：它们在下面的小字参考行里）
-        let marks = [(F_ROT_MHZ, format!("自转 {F_ROT_MHZ:.2} mHz (419 s)")),
-                     (F_FLEX_MHZ, format!("Phase B 裸系绳 178 s（{F_FLEX_MHZ:.2} mHz）"))];
-        for (f_mhz, _label) in marks.iter() {
-            let x = f_to_x(*f_mhz);
+        // 参考虚线留着（自转 / 裸系绳挠曲模态），名字进 tooltip；轴下只放 7 px 的两个数字，
+        // 挤在一起就两个都不画——绝不为它们再占一行。
+        let marks = [F_ROT_MHZ, F_FLEX_MHZ];
+        for f_mhz in marks {
+            let x = f_to_x(f_mhz);
             let mut y = y0;
             while y < y1 {
                 p.line_segment([egui::pos2(x, y), egui::pos2(x, (y + 4.0).min(y1))],
@@ -1993,63 +2097,32 @@ impl App {
                 y += 8.0;
             }
         }
-        // 顶部：标题（左）+ 图例（右，同一行；标题先截断到图例左边，绝不互相覆盖）
-        let cap = if narrow {
-            "频谱 · 0..50 mHz".to_string()
-        } else {
-            format!("频谱 · 中点有符号弦残差 · 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样",
-                    1e3 / FFT_N as f64)
-        };
-        let legend_w = 78.0;
-        let cap = fit(&cap, egui::FontId::monospace(10.0), (x1 - legend_w - 6.0) - x0);
-        let cw = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), dim).size().x;
-        chip(egui::pos2(x0, rect.top() + 3.0), cap, dim);
-        let lx = (x1 - legend_w).max(x0 + cw + 8.0);
-        p.circle_filled(egui::pos2(lx + 4.0, rect.top() + 9.0), 3.0, col_in);
-        p.text(egui::pos2(lx + 10.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面内",
-               egui::FontId::monospace(10.0), col_in);
-        p.circle_filled(egui::pos2(lx + 44.0, rect.top() + 9.0), 3.0, col_out);
-        p.text(egui::pos2(lx + 50.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面外",
-               egui::FontId::monospace(10.0), col_out);
-        // 每个通道一行峰值（左对齐、按面板宽度截断）
-        let (fi1, ti1) = self.sim.spec.peaks_in[0];
-        let (fi2, ti2) = self.sim.spec.peaks_in[1];
-        let (fo1, to1) = self.sim.spec.peaks_out[0];
-        let (fo2, to2) = self.sim.spec.peaks_out[1];
-        let excited = self.sim.spec.max_out > 1e-6;
-        let maxw = (x1 - x0).max(40.0);
-        let txt_in = if narrow {
-            format!("面内 峰1 {fi1:.2} mHz ({ti1:.0} s)")
-        } else {
-            format!("面内 峰1 {fi1:.2} mHz ({ti1:.0} s) · 峰2 {fi2:.2} mHz ({ti2:.0} s) · 峰幅 ≈ {:.2} m",
-                    self.sim.spec.amp_in)
-        };
-        let txt_out = if !excited {
-            "面外 恒为零（面外未受激）".to_string()
-        } else if narrow {
-            format!("面外 峰1 {fo1:.2} mHz ({to1:.0} s)")
-        } else {
-            format!("面外 峰1 {fo1:.2} mHz ({to1:.0} s) · 峰2 {fo2:.2} mHz ({to2:.0} s) · 峰幅 ≈ {:.2} m",
-                    self.sim.spec.amp_out)
-        };
-        for (row, txt, col) in [(1usize, txt_in, col_in), (2, txt_out, col_out)] {
-            let txt = fit(&txt, egui::FontId::monospace(10.0), maxw);
-            chip(egui::pos2(x0, rect.top() + 3.0 + 13.0 * row as f32), txt, col);
+        let lw_a = p.layout_no_wrap(format!("{F_ROT_MHZ:.2}"), egui::FontId::monospace(7.0), dim).size().x;
+        let lw_b = p.layout_no_wrap(format!("{F_FLEX_MHZ:.2}"), egui::FontId::monospace(7.0), dim).size().x;
+        if f_to_x(F_FLEX_MHZ) - f_to_x(F_ROT_MHZ) > 0.5 * (lw_a + lw_b) + 3.0 {
+            p.text(egui::pos2(f_to_x(F_ROT_MHZ) + 1.0, y1 - 1.0), egui::Align2::LEFT_BOTTOM,
+                   format!("{F_ROT_MHZ:.2}"), egui::FontId::monospace(7.0), dim);
+            p.text(egui::pos2(f_to_x(F_FLEX_MHZ) + 1.0, y1 - 1.0), egui::Align2::LEFT_BOTTOM,
+                   format!("{F_FLEX_MHZ:.2}"), egui::FontId::monospace(7.0), dim);
         }
-        // 小一号的参考行（已知频率），面板装不下就整块丢掉
-        if show_refs {
-            for (idx, (_f, label)) in marks.iter().enumerate() {
-                let txt = fit(label, egui::FontId::monospace(9.0), maxw);
-                chip(egui::pos2(x0, rect.top() + 45.0 + 11.0 * idx as f32), txt,
-                     egui::Color32::from_rgb(150, 150, 175));
-            }
-        }
-        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
-               if narrow { "1 s 采样 · 4096 点 · 轴向 13 s 见 T_hub" } else {
-                   "采样在物理步里做（每 100 步 = 1 s 仿真时间，与倍速无关）· 轴向呼吸模态（~13 s / 77 mHz）是纵向的，两条横向通道里都没有——看 T_hub 那条曲线的振荡"
-               },
-               egui::FontId::monospace(9.0), dim);
     }
+
+}
+
+/// 逐字截断到给定宽度（CJK 也照截）：版面里绝不出现"字被面板边缘切掉"的样子。
+fn fit_text(p: &egui::Painter, txt: &str, font: egui::FontId, maxw: f32) -> String {
+    if p.layout_no_wrap(txt.to_string(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
+        return txt.to_string();
+    }
+    let mut cs: Vec<char> = txt.chars().collect();
+    while !cs.is_empty() {
+        cs.pop();
+        let cand: String = cs.iter().chain(std::iter::once(&'…')).collect();
+        if p.layout_no_wrap(cand.clone(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
+            return cand;
+        }
+    }
+    "…".to_string()
 }
 
 impl App {
