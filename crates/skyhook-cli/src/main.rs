@@ -1,6 +1,6 @@
 use skyhook_core::control::{out_of_plane_state, HierarchicalController, NormalChannel};
 use skyhook_core::physics::{
-    atmosphere_density, dipole_field, Drag, Lorentz, Skyhook, SkyhookConfig, Vec3,
+    atmosphere_density, dipole_field, Climber, Drag, Lorentz, Skyhook, SkyhookConfig, Vec3,
     EARTH_DIPOLE_MOMENT, MU, MU0_4PI, OMEGA_EARTH, R_EARTH,
 };
 use skyhook_core::rendezvous::*;
@@ -937,13 +937,54 @@ fn drag_enabled() -> bool {
     has_arg("--drag")
 }
 
-/// 场景构造用的配置：`SkyhookConfig::default()` + 两个命令行开关。
+/// 场景构造用的配置：`SkyhookConfig::default()` + 命令行开关。
 ///
-/// 不给任何开关时**逐位等于** `SkyhookConfig::default()`：`drag` 仍是 false。
+/// 不给任何开关时**逐位等于** `SkyhookConfig::default()`：`drag` 仍是 false、
+/// `climber` 仍是 `None`。
 fn skyhook_cfg() -> SkyhookConfig {
     let mut cfg = SkyhookConfig::default();
     cfg.drag = drag_enabled();
+    cfg.climber = climber_arg(&cfg);
     cfg
+}
+
+/// `--climber <kg>`（默认 0 = 关闭）/ `--climber-brake <N·s/m>`（默认 0 = 自由滑动）/
+/// `--climber-at <0..1>`（初始位置占系绳总长的比例，默认 0.5）：滑动配重（攀爬者）。
+///
+/// 默认 0 就是 `SkyhookConfig::climber = None` —— 物理里一个字节都不碰，既有场景与检查器
+/// 逐位不变（`check_regression.py` 的 8 个 CSV）。给了质量才算挂上一颗质点：`s` 是沿系绳的
+/// 原长弧长（`Skyhook::new` 会把它钳进 `[0.02L, 0.98L]`），`ṡ` 初始为 0（自然挂上去）。
+fn climber_arg(cfg: &SkyhookConfig) -> Option<Climber> {
+    let m = oop_arg("--climber", 0.0);
+    if !(m.is_finite() && m > 0.0) {
+        if has_arg("--climber") {
+            eprintln!("警告: --climber {m} 不是正数，按关闭（无攀爬者）处理");
+        }
+        return None;
+    }
+    let brake = oop_arg("--climber-brake", 0.0);
+    let c_brake = if brake.is_finite() && brake >= 0.0 {
+        brake
+    } else {
+        eprintln!("警告: --climber-brake {brake} 不是非负数，按 0（自由滑动）处理");
+        0.0
+    };
+    let at = oop_arg("--climber-at", 0.5);
+    let frac = if !at.is_finite() {
+        eprintln!("警告: --climber-at {at} 不是有限数，按 0.5 处理");
+        0.5
+    } else if !(0.0..=1.0).contains(&at) {
+        eprintln!("警告: --climber-at {at} 不在 [0, 1] 里，按 0.5 处理");
+        0.5
+    } else {
+        at
+    };
+    Some(Climber {
+        mass: m,
+        s: frac * cfg.total_len, // Skyhook::new 会按原长量程钳进 [0.02L, 0.98L]
+        s_dot: 0.0,
+        c_brake,
+    })
 }
 
 /// `--ka-schedule <on|off>`：大脑层半长轴增益调度开关。**默认 off**。
@@ -1067,12 +1108,21 @@ fn print_run_params(mode: &str) {
         )
     };
     println!(
-        "运行参数: 模式={} | --thrust = {:.0} N（大脑层主站推力上限{}） | --drag = {}（大气阻力{}） | 大脑层 k_a = {}",
+        "运行参数: 模式={} | --thrust = {:.0} N（大脑层主站推力上限{}） | --drag = {}（大气阻力{}） | 攀爬者 = {} | 大脑层 k_a = {}",
         mode,
         hub_thrust_limit(),
         if has_arg("--thrust") { "" } else { "，默认" },
         if drag_enabled() { "on" } else { "off" },
         if drag_enabled() { " 已启用" } else { "默认关闭" },
+        match skyhook_cfg().climber {
+            Some(c) => format!(
+                "{:.0} kg @ s0 = {:.3}L, c_brake = {:.0e} N·s/m（滑动配重）",
+                c.mass,
+                c.s / SkyhookConfig::default().total_len,
+                c.c_brake
+            ),
+            None => "off（默认，--climber <kg> 可开）".to_string(),
+        },
         ka
     );
 }
@@ -3651,7 +3701,11 @@ fn exchange_ratio() -> f64 {
 /// 这一个设计选择的后果。真实交换站会在**相对速度很小**的时候交接（同轨/同站资源），
 /// 这一档就是量"把交接速度降下来能买到什么"。
 fn inbound_dv_arg() -> Option<f64> {
-    let v = oop_arg("--inbound-dv", -1.0);
+    // 默认 300 m/s = **兼容设施接力交付**的入站（准静态）。−1（自动）仍然可选：那是
+    // "末端半径上的圆轨道载荷"（520 km 处 ≈1244 m/s），相对速度大四倍，会把系绳打到
+    // 长时间贴近松弛 —— 只用于冲击对比。所有 checker 都跑 r = 0（单向），
+    // 这条默认值在 r = 0 下根本不参与，所以数字不受影响。
+    let v = oop_arg("--inbound-dv", 300.0);
     if v < 0.0 {
         return None;
     }
@@ -3662,7 +3716,8 @@ fn inbound_dv_arg() -> Option<f64> {
     Some(v)
 }
 
-/// 入站载荷在末端处的**相对速度**：载荷在末端当前半径上做**圆轨道、顺行切向**飞行。
+/// 入站载荷在末端处的**相对速度**：默认 300 m/s = 兼容设施接力交付（准静态）；
+/// `--inbound-dv -1` 时才走下面这条"末端半径圆轨道"的推导（≈1244 m/s，冲击对比用）。
 ///
 /// 为什么是这条轨道（而不是随便给个速度）：末端在 tip-down 时位于整条系绳的最低点
 /// （质心下方 80 km），它的合速度 = `v_cm − ω·L_tip`（自转把末端拖慢了）。同一高度上的
@@ -4642,6 +4697,430 @@ fn run_campaign_mode() {
 
 
 // ============================================================================================
+// 实验十一 (--climber-test)：滑动配重（攀爬者）的三条验收
+// --------------------------------------------------------------------------------------------
+// 三条判据（任务书原样），全部自带数字：
+//   1. **无制动自由滑动**：从 0.5L 出发必须向**末端**（远离质心）滑出去、停在 0.98L 端点。
+//      驱动力是 `t̂·(g − a_local)`，平衡态里它 ≈ `ω²(s − s_cm) + 重力梯度`。本配置
+//      `ω² = 2.25e-4 s⁻²`，重力梯度 `2μg/r³ ≈ 3.5e-7 s⁻²`（径向，符号也是向外）—— 离心项
+//      大三个数量级。所以"向外"不是调出来的，是这两个数的大小关系决定的。轨迹与到达时间都打印。
+//   2. **强制动**：`c_brake` 扫到 1e6 N·s/m，`|Δs|` 必须留在初始位置的几个百分点以内。
+//   3. **阻尼**：跑**面内被激励**的场景 —— tip-down 时抓一件 **r = 2 的双向交换**载荷
+//      （`exchange_catch(m_out = 250 kg, ratio = 2)`，与
+//      `--campaign-duty --campaign-exchange 2 --campaign-masses 250` 的第一次捕获是同一个
+//      动作：500 kg 以 1244 m/s 的迎头速度进站），然后按同一套政策抛载。比较
+//      "无攀爬者 / 1 t / 5 t × 中等制动"的**面内偏差包络**（`flex` 的面内类比：各节点相对
+//      hub→tip 弦的垂直偏移的最大值），并打印制动耗散掉的总能量 `∫ c_brake ṡ² dt` ——
+//      后者才是"能量确实离开了系绳"的证据，包络变小只是它的后果。
+// ============================================================================================
+
+/// 面内**弦相对挠曲残差**的最大值 (m)：`flex`（面外，见 `control::out_of_plane_state`）
+/// 在面内的类比。
+///
+/// `resid_i = |(r_i − r_hub) − ((r_i − r_hub)·ê)·ê|`，`ê` = hub→tip 单位矢量。
+/// 任意**刚体**转动（整条系绳绕质心刚性转）下它恒为 0，所以它量的就是"系绳相对那条直线的
+/// 横向偏移"。平面运行里 `resid_i` 的 z 分量逐位是 0，取模长就是面内横向偏移。
+fn inplane_flex_max(sim: &Skyhook) -> f64 {
+    let n = sim.rel_pos.len();
+    let d = sim.rel_pos[n - 1].sub(sim.rel_pos[0]);
+    let len = d.norm();
+    if !(len > 1e-9) {
+        return 0.0;
+    }
+    let e = d.scale(1.0 / len);
+    let mut worst = 0.0f64;
+    for i in 0..n {
+        let r = sim.rel_pos[i].sub(sim.rel_pos[0]);
+        let perp = r.sub(e.scale(r.dot(e)));
+        let m = perp.norm();
+        if m > worst {
+            worst = m;
+        }
+    }
+    worst
+}
+
+/// 一次"面内被激励"场景的结果（`--climber-test` 第 3 部分的一行）
+struct ClimberExcite {
+    /// 攀爬者质量 (kg)；0 = 没有攀爬者
+    mass: f64,
+    c_brake: f64,
+    /// 面内偏差包络，按事件分窗：
+    /// `[0]` 捕获前；`[1]` 捕获→抛载；`[2]` 抛载后 0..100 s；`[3]` 抛载后 100..200 s；
+    /// `[4]` 抛载后 200..400 s；`[5]` 抛载后 400 s 以后（自由衰减段）
+    env: [f64; 6],
+    /// 抛载前（也就是捕获之后那一段）的最大包络 (m)：与"每抓一次激励出多大偏差"同一个量
+    env_after_catch: f64,
+    /// 全程最大包络 (m)
+    env_max: f64,
+    /// 制动耗散掉的总能量 (J)
+    w_brake: f64,
+    /// 攀爬者的起点 / 终点 (m)，`s` 的坐标
+    s0: f64,
+    s_end: f64,
+    /// 峰值主站张力 (kN)
+    peak_hub_kn: f64,
+    /// 捕获 / 抛载时刻 (s)
+    t_cap: f64,
+    t_rel: f64,
+    /// 有没有真的抓到并抛出去（tip-down / tip-up 判据都命中）
+    captured: bool,
+}
+
+/// 跑一次面内被激励的场景：`t_end` 秒，tip-down 抓一件 r = 2 的双向交换载荷再抛载。
+///
+/// 控制层与 `run_experiment` 的 "全分层控制" 完全同节拍（脊髓/小脑每步、大脑每 100 步）：
+/// 要证明的是"这三层都不阻尼系绳的面内摆动"，所以它们必须在场。
+fn climber_excite_run(cfg: &SkyhookConfig, t_end: f64) -> ClimberExcite {
+    let seg_len = cfg.total_len / cfg.n_segments as f64;
+    let mut sim = Skyhook::new(cfg);
+    let (cm0, _, _, _) = sim.diagnostics();
+    let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg_len);
+    ctrl.enable_spinal = true;
+    ctrl.enable_cerebellum = true;
+    ctrl.enable_brain = true;
+    ctrl.max_hub_thrust = hub_thrust_limit();
+    apply_brain_gains(&mut ctrl);
+    ctrl.t_nom = sim.t_nominal;
+    ctrl.l0_ref = sim.rest_len[0];
+
+    let dt = 0.01;
+    let steps = (t_end / dt) as usize;
+    let next_capture_t = std::f64::consts::PI / cfg.omega;
+    let mut captured_at = f64::NAN;
+    let mut release_at = f64::NAN;
+    let mut since_capture = 0usize;
+    let mut env = [0.0f64; 6];
+    let mut env_after_catch = 0.0f64;
+    let mut env_max = 0.0f64;
+    let mut w_brake = 0.0f64;
+    let mut peak_hub = 0.0f64;
+    let s0 = sim.climber.map(|c| c.s).unwrap_or(f64::NAN);
+
+    for step in 0..=steps {
+        let t = step as f64 * dt;
+        let align = sim.tip_radial_alignment();
+        if captured_at.is_nan() && t >= next_capture_t && align < -0.999 {
+            // r = 2 的双向交换：抓 500 kg（迎头 1244 m/s），立刻把 250 kg 推回去
+            exchange_catch(&mut sim, 250.0, 2.0);
+            captured_at = t;
+        } else if !captured_at.is_nan() && release_at.is_nan() {
+            since_capture += 1;
+            if align > 0.999 && since_capture >= CAMPAIGN_REL_GUARD {
+                sim.release_payload(250.0, Vec3::default());
+                sim.compute_accelerations();
+                release_at = t;
+            }
+        }
+
+        // ---- 观测量：窗口按事件切（[0] 捕获前 / [1] 捕获→抛载 / [2..6] 抛载后）
+        let e = inplane_flex_max(&sim);
+        if e > env_max {
+            env_max = e;
+        }
+        let idx = if captured_at.is_nan() {
+            0
+        } else if release_at.is_nan() {
+            if e > env_after_catch {
+                env_after_catch = e;
+            }
+            1
+        } else {
+            let d = t - release_at;
+            if d < 100.0 {
+                2
+            } else if d < 200.0 {
+                3
+            } else if d < 400.0 {
+                4
+            } else {
+                5
+            }
+        };
+        if e > env[idx] {
+            env[idx] = e;
+        }
+        if sim.tensions[0] > peak_hub {
+            peak_hub = sim.tensions[0];
+        }
+        if sim.climber.is_some() {
+            w_brake += sim.climber_brake_power() * dt;
+        }
+
+        ctrl.update_spinal(&mut sim, dt);
+        ctrl.update_cerebellum(&mut sim, dt);
+        if step % 100 == 0 {
+            ctrl.update_brain(&mut sim);
+        }
+        sim.step(dt);
+    }
+
+    ClimberExcite {
+        mass: cfg.climber.map(|c| c.mass).unwrap_or(0.0),
+        c_brake: cfg.climber.map(|c| c.c_brake).unwrap_or(0.0),
+        env,
+        env_after_catch,
+        env_max,
+        w_brake,
+        s0,
+        s_end: sim.climber.map(|c| c.s).unwrap_or(f64::NAN),
+        peak_hub_kn: peak_hub / 1000.0,
+        t_cap: captured_at,
+        t_rel: release_at,
+        captured: !captured_at.is_nan() && !release_at.is_nan(),
+    }
+}
+
+/// `--climber-test` 入口
+fn run_climber_test_mode() {
+    print_run_params("--climber-test");
+    let base = skyhook_cfg();
+    let dt = 0.01;
+    let m_arg = if base.climber.is_some() {
+        oop_arg("--climber", 1_000.0)
+    } else {
+        1_000.0
+    };
+    let frac_arg = oop_arg("--climber-at", 0.5);
+    let cfg_with = |mass: f64, brake: f64, frac: f64| -> SkyhookConfig {
+        let mut c = skyhook_cfg();
+        c.climber = Some(Climber {
+            mass,
+            s: frac * c.total_len,
+            s_dot: 0.0,
+            c_brake: brake,
+        });
+        c
+    };
+
+    // ---- 1. 无制动自由滑动
+    println!(
+        "\n--- 1. 无制动自由滑动 (m_c = {m_arg:.0} kg, c_brake = 0, s0 = {frac_arg:.2}L) ---"
+    );
+    println!("{:>6} | {:>10} | {:>10} | {:>12} | {:>12}", "t(s)", "s(m)", "s/L", "ṡ(m/s)", "drive(m/s²)");
+    let mut sim = Skyhook::new(&cfg_with(m_arg, 0.0, frac_arg));
+    let (_, hi) = sim.climber_limits();
+    let s0 = sim.climber.unwrap().s;
+    let mut t_hit = f64::NAN;
+    let mut s_min = s0;
+    for step in 0..=40_000usize {
+        if step % 1000 == 0 {
+            let c = sim.climber.unwrap();
+            println!(
+                "{:>6.0} | {:>10.1} | {:>10.4} | {:>12.4} | {:>12.4}",
+                step as f64 * dt,
+                c.s,
+                c.s / hi * 0.98,
+                c.s_dot,
+                sim.climber_drive
+            );
+        }
+        sim.step(dt);
+        let c = sim.climber.unwrap();
+        if c.s < s_min {
+            s_min = c.s;
+        }
+        if t_hit.is_nan() && c.s >= hi {
+            t_hit = (step + 1) as f64 * dt;
+        }
+    }
+    let c = sim.climber.unwrap();
+    println!(
+        "结论: {} —— 起点 {:.1} m ({:.4}L)，400 s 后 {:.1} m ({:.4}L)，ṡ = {:+.3e} m/s；\
+         到达 0.98L 用时 {:.1} s；全程 s 最小 {:.1} m（{}向内跑）",
+        if c.s >= hi - 1e-6 { "滑到 0.98L 端点并停住" } else { "没有滑到端点" },
+        s0,
+        s0 / hi * 0.98,
+        c.s,
+        c.s / hi * 0.98,
+        c.s_dot,
+        t_hit,
+        s_min,
+        if s_min < s0 - 1e-6 { "有" } else { "没有" }
+    );
+
+    // ---- 2. 强制动
+    println!("\n--- 2. 强制动：300 s 内 |s − s0| 的最大值 ---");
+    println!(
+        "{:>8} | {:>12} | {:>12} | {:>10} | {:>12}",
+        "m_c(kg)", "c_brake", "|Δs|max(m)", "占 L", "末态 ṡ(m/s)"
+    );
+    for mass in [1_000.0, 5_000.0] {
+        for brake in [1.0e3, 1.0e4, 1.0e5, 1.0e6] {
+            let mut sim = Skyhook::new(&cfg_with(mass, brake, frac_arg));
+            let l: f64 = sim.climber_limits().1 / 0.98;
+            let s0 = sim.climber.unwrap().s;
+            let mut drift = 0.0f64;
+            for _ in 0..30_000 {
+                sim.step(dt);
+                let c = sim.climber.unwrap();
+                drift = drift.max((c.s - s0).abs());
+            }
+            let c = sim.climber.unwrap();
+            println!(
+                "{:>8.0} | {:>12.0e} | {:>12.2} | {:>9.4}% | {:>12.3e}",
+                mass,
+                brake,
+                drift,
+                100.0 * drift / l,
+                c.s_dot
+            );
+        }
+    }
+
+    // ---- 3. 阻尼：面内被激励的场景
+    let t_end = 1_400.0;
+    let payload = 250.0;
+    let mut rows: Vec<ClimberExcite> = Vec::new();
+    rows.push(climber_excite_run(&skyhook_cfg(), t_end)); // 无攀爬者（对照组）
+    for &mass in &[1_000.0, 5_000.0] {
+        for &brake in &[2.0e3, 2.0e4] {
+            rows.push(climber_excite_run(&cfg_with(mass, brake, frac_arg), t_end));
+        }
+    }
+    println!(
+        "\n--- 3. 阻尼：tip-down 抓一件 r = 2 的双向交换载荷（{payload:.0} kg 出站 / 500 kg 进站，\
+         迎头 1244 m/s），三层控制全开，{t_end:.0} s ---"
+    );
+    println!(
+        "包络 = 面内**弦相对挠曲残差**的最大值（`flex` 的面内类比：各节点相对 hub→tip 弦的\
+         垂直偏移，任意刚体转动下恒为 0）"
+    );
+    println!(
+        "{:>8} | {:>9} | {:>10} | {:>10} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9} | {:>10} | {:>9}",
+        "m_c(kg)",
+        "c_brake",
+        "捕获前",
+        "捕获→抛载",
+        "抛+0-100",
+        "抛+100-200",
+        "抛+200-400",
+        "抛+400后",
+        "全程最大",
+        "制动耗散(J)",
+        "峰值T_kN"
+    );
+    for r in rows.iter() {
+        println!(
+            "{:>8.0} | {:>9.0e} | {:>10.1} | {:>10.1} | {:>9.1} | {:>9.1} | {:>9.1} | {:>9.1} | \
+             {:>9.1} | {:>10.3e} | {:>9.1}",
+            r.mass,
+            r.c_brake,
+            r.env[0],
+            r.env_after_catch,
+            r.env[2],
+            r.env[3],
+            r.env[4],
+            r.env[5],
+            r.env_max,
+            r.w_brake,
+            r.peak_hub_kn
+        );
+    }
+    let b = &rows[0];
+    println!(
+        "捕获 t = {:.1} s、抛载 t = {:.1} s（{}）。对照组（无攀爬者）：捕获后包络 {:.1} m，\
+         抛载后 400 s 以后仍有 {:.1} m —— 自由衰减段几乎不衰减（就是「没有东西阻尼它」）",
+        b.t_cap,
+        b.t_rel,
+        if b.captured { "两次事件都完成" } else { "事件没跑完" },
+        b.env_after_catch,
+        b.env[5]
+    );
+    for r in rows.iter().skip(1) {
+        println!(
+            "  攀爬者 {:>5.0} kg / c_brake {:>6.0e}: 捕获后包络 {:.1} m（对照的 {:.3} 倍，\
+             降 {:.1}%）；抛载后 400 s 以后 {:.1} m（{:.3} 倍）；s: {:.1} → {:.1} m；\
+             制动耗散 {:.3e} J（面内偏差的「势能」量级 {:.1e} J）",
+            r.mass,
+            r.c_brake,
+            r.env_after_catch,
+            r.env_after_catch / b.env_after_catch,
+            100.0 * (1.0 - r.env_after_catch / b.env_after_catch),
+            r.env[5],
+            r.env[5] / b.env[5],
+            r.s0,
+            r.s_end,
+            r.w_brake,
+            flex_energy_scale(b.env_after_catch)
+        );
+    }
+
+    // ---- 4. 正面控制：同一个制动器对**轴向**（呼吸）模态有效吗？
+    //
+    // 为什么要这一段：第 3 部分是**否**（≤ 2%），如果只报那个数，读者没法区分"攀爬者是摆设"
+    // 和"攀爬者工作正常、只是它看的坐标跟面内弯曲模态几乎正交"。轴向模态正好相反：呼吸
+    // 运动就是沿绳的拉伸，`ṡ` 对它是**一阶**耦合。所以这里是同一个制动器的阳性对照：
+    // 它若能把轴向模态摁下去，就说明制动这条路没坏，第 3 部分的"没有"是模态错配而不是 bug。
+    //
+    // 激励：t = 0 的零净动量**径向**速度冲击（末端 +v_rad、主站 −v_rad·m_tip/m_hub），
+    // 只点着呼吸模态（周期 2π/sqrt(k·(1/m_i + 1/m_{i+1})) ≈ 1.5 s）。
+    // 幅度：主站张力在连续 100 s 窗口里的峰-峰值 (kN)，100 s ≈ 67 个呼吸周期。
+    println!(
+        "\n--- 4. 阳性对照：轴向（呼吸）模态，t = 0 的零净动量径向冲击 v_rad = 1.0 m/s ---"
+    );
+    println!("幅度 = 主站张力在连续 100 s 窗口里的峰-峰值 (kN)；0..400 s，100 s ≈ 67 个呼吸周期");
+    print!("{:>8} | {:>9} |", "m_c(kg)", "c_brake");
+    for w in 0..4 {
+        print!(" {:>9}", format!("{}-{}s", w * 100, (w + 1) * 100));
+    }
+    println!(" | {:>10}", "衰减 4/1");
+    for &(mass, brake) in &[
+        (0.0, 0.0),
+        (1_000.0, 2.0e3),
+        (1_000.0, 2.0e4),
+        (5_000.0, 2.0e4),
+    ] {
+        let cfg = if mass > 0.0 {
+            cfg_with(mass, brake, frac_arg)
+        } else {
+            skyhook_cfg()
+        };
+        let mut sim = Skyhook::new(&cfg);
+        let tip = sim.rel_pos.len() - 1;
+        let r_hat = sim.origin.scale(1.0 / sim.origin.norm());
+        let v_rad = 1.0;
+        let (m_tip, m_hub) = (sim.mass[tip], sim.mass[0]);
+        sim.vel[tip] = sim.vel[tip].add(r_hat.scale(v_rad));
+        sim.vel[0] = sim.vel[0].sub(r_hat.scale(v_rad * m_tip / m_hub));
+        let (mut lo, mut hi) = ([f64::INFINITY; 4], [f64::NEG_INFINITY; 4]);
+        for step in 0..=40_000usize {
+            let w = ((step as f64 * dt) / 100.0) as usize;
+            let w = w.min(3);
+            let t = sim.tensions[0];
+            if t < lo[w] {
+                lo[w] = t;
+            }
+            if t > hi[w] {
+                hi[w] = t;
+            }
+            sim.step(dt);
+        }
+        let amp: Vec<f64> = (0..4).map(|w| (hi[w] - lo[w]) / 1000.0).collect();
+        print!(
+            "{:>8.0} | {:>9.0e} |",
+            mass, brake
+        );
+        for a in amp.iter() {
+            print!(" {:>9.2}", a);
+        }
+        println!(" | {:>10.4}", amp[3] / amp[0]);
+    }
+}
+
+/// 面内偏差 `amplitude` (m) 对应的弹性势能量级 (J)：`½·M_tether·(ω_flex·A)²`，
+/// `ω_flex = π·c/L`（`c = sqrt(T_nom/λ)`，张力弦的一阶模态）。只作量级参照。
+fn flex_energy_scale(amplitude: f64) -> f64 {
+    let cfg = SkyhookConfig::default();
+    let lambda = cfg.tether_mass / cfg.total_len;
+    let t_nom = 227.4e3;
+    let c = (t_nom / lambda).sqrt();
+    let omega = std::f64::consts::PI * c / cfg.total_len;
+    0.5 * cfg.tether_mass * (omega * amplitude) * (omega * amplitude)
+}
+
+
+// ============================================================================================
 // 实验十 (--campaign-duty)：占空比模式 —— 节奏由**复原**决定，不是由自转周期决定
 // --------------------------------------------------------------------------------------------
 // `--campaign` 假设"每圈一次捕获 + 一次抛载"，也就是每 419 s（自转周期）或 452 s（拍频）一件。
@@ -5594,7 +6073,11 @@ fn main() {
         run_campaign_duty_mode();
         return;
     }
-    // 第九个实验模式：大气阻力探针（--drag-probe）。独立模式，只写 telemetry_drag_sink.csv
+    // 第十一个实验模式：滑动配重（攀爬者）的三条验收，见 run_climber_test_mode
+    if std::env::args().any(|a| a == "--climber-test") {
+        run_climber_test_mode();
+        return;
+    }    // 第九个实验模式：大气阻力探针（--drag-probe）。独立模式，只写 telemetry_drag_sink.csv
     if std::env::args().any(|a| a == "--drag-probe") {
         run_drag_probe_mode();
         return;

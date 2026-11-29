@@ -334,7 +334,10 @@ impl Default for Load {
             // 入站:出站比全局默认 2.0（动量中性附近）：两个循环模式一开就是双向搬运。
             // 0 = 单向是**对照**，不是运营方案 —— 显式设 0 仍然允许，但会触发预警。
             exchange: 2.0,
-            inbound_dv: -1.0,
+            // 入站相对速度默认 300 m/s = 由**兼容设施接力交付**的入站（准静态、温和交接）。
+            // `自动（−1）` 仍可选：那是"末端半径上的圆轨道载荷"（520 km 处 ≈1244 m/s），
+            // 冲击大到会把系绳打到接近松弛 —— 只用于冲击对比，不适合当运营默认。
+            inbound_dv: 300.0,
         }
     }
 }
@@ -401,6 +404,9 @@ struct Sim {
     duty_dvs: Vec<f64>,
     /// 自转角速度 ω (rad/s)：动量记账 `Δv = 2ω·L_tip·m/M` 用（取自 SkyhookConfig）
     omega: f64,
+    /// 运营节拍全程的主站张力 min/max (kN)：用来判断"是不是一直在贴近松弛"
+    ops_t_hub_min: f64,
+    ops_t_hub_max: f64,
     /// 末端朝地（tip-down）时的**最低高度** (km)：设计门限 200 / 硬底线 120 都看它
     min_tip_km: f64,
     /// 首次跌破 200 km 的时刻（s）：selftest 用它打印事件
@@ -466,6 +472,8 @@ impl Sim {
             duty_timeouts: 0,
             duty_dvs: Vec::new(),
             omega: cfg.omega,
+            ops_t_hub_min: f64::INFINITY,
+            ops_t_hub_max: f64::NEG_INFINITY,
             min_tip_km: f64::INFINITY,
             tip_warn_t: None,
             duty_a_pre: 0.0,
@@ -724,6 +732,15 @@ impl Sim {
                         "设计余量不足：末端朝地 {:.1} km < 200 km（阻力 29 N 量级，且快速上升）（t = {:.1} s 首次触发）",
                         self.min_tip_km, self.t
                     );
+                }
+            }
+            if self.load.duty {
+                let th = self.sk.tensions[0] / 1e3;
+                if th < self.ops_t_hub_min {
+                    self.ops_t_hub_min = th;
+                }
+                if th > self.ops_t_hub_max {
+                    self.ops_t_hub_max = th;
                 }
             }
             if !alt.is_finite() || r <= R_EARTH || alt < 0.0 || v_node > 50e3 {
@@ -1121,12 +1138,19 @@ impl App {
         // 这样它不随系绳姿态变（t = 0 时约 80 km，与 CLI 的记账同一个数）。
         let cm_off = cm.sub(self.sim.sk.origin);
         let l_tip = self.sim.sk.rel_pos[NODES - 1].sub(cm_off).norm().max(1.0);
+        let r_cm = cm.norm();
         let k_a = self.sim.ctrl.brain_k_a.max(1e-9);
         // campaign 的动量记账：每 kg 每件 2ω·L_tip/M (m/s)
         // 每 kg 每件的动量代价 = 2ω·L_tip/M（campaign 的记账）；入站把它按 r 抵掉一部分
         let dv_cost = 2.0 * self.sim.omega * l_tip / mm;
+        // 入站相对速度：显式给了就用它；「自动」用 tip-down 的**名义**几何估
+        // （末端被自转拖慢 ω·L_tip），而不是当前这一刻的瞬时值 —— 否则预估值会随相位抖。
         let dv_in = if self.load.exchange > 0.0 {
-            self.sim.inbound_rel_vel().norm()
+            if self.load.inbound_dv >= 0.0 {
+                self.load.inbound_dv
+            } else {
+                ((MU / (r_cm + l_tip)).sqrt() - (cmv.norm() - self.sim.omega * l_tip)).max(0.0)
+            }
         } else {
             0.0
         };
@@ -1156,7 +1180,8 @@ impl App {
                 format!(
                     "⚠ 每圈一件（节拍由自转定，不是由补能定）+ {}：每圈 Δa ≈ {:+.1} km（模型记账）；这个节拍只适合当对照，可持续的运营请用「运营节拍」",
                     ratio_label(self.load.exchange),
-                    2.0 * a_t * dv_signed / v_t / 1e3
+                    // 符号约定：正的 dv_signed = 净丢动量 ⇒ Δa **下降**（负号让文字读起来对）
+                    -2.0 * a_t * dv_signed / v_t / 1e3
                 )
             });
         } else if self.load.exchange <= 0.0 {
@@ -1327,13 +1352,17 @@ impl App {
                         "入站:出站质量比 r = m_in / m_out（CLI 的 --campaign-exchange）。\n\
                          0 = 单向（今天的行为）；tip-down 抓入站 r×抛载质量，r>1 时多出来的\n\
                          (r−1)×抛载质量在底部就地放出，剩下的抛载质量带到 tip-up 抛出。\n\
-                         **动量中性大约在 r ≈ 2**（入站在 1244 m/s 下带来的动量正好补上抛载拿走的），\n\
-                         所以默认就是 2；r = 0（单向）只是对照，会一直掉轨道。");
+                         默认 r = 2 / Δv入 = 300 m/s 是「兼容设施接力」的准静态点。\n\
+                         注意：动量中性点随入站速度走 —— 1244 m/s 时约在 r ≈ 2，300 m/s 时要 r ≈ 8\n\
+                         （超出量程），所以 r = 2 + 300 m/s 是**温和的净损失**，靠补能能补回来。\n\
+                         r = 0（单向）只是对照，会一直掉轨道。");
                 ui.add(egui::DragValue::new(&mut self.load.inbound_dv).speed(10.0).range(-1.0..=2000.0)
                     .prefix("Δv入 ").suffix(" m/s"))
                     .on_hover_text(
                         "入站载荷在末端处的相对速度（CLI 的 --inbound-dv）。\n\
-                         −1 = 自动：末端所在半径上的**圆轨道**速度减掉末端速度（520 km 处约 1244 m/s）；\n\
+                         **300 m/s（默认）= 由兼容设施接力交付的入站**：准静态、温和交接，系绳张力留在正常带内。\n\
+                         −1 = 自动：末端所在半径上的**圆轨道**载荷的相对速度（520 km 处约 1244 m/s）——\n\
+                         冲击大到会让系绳长时间贴近松弛，只用于冲击对比。\n\
                          ≥ 0 = 纯切向顺行、模长就是它。");
                 self.sim.load.exchange = self.load.exchange;
                 self.sim.load.inbound_dv = self.load.inbound_dv;
@@ -1375,6 +1404,7 @@ impl App {
                     // （抓 250 抛 5000）等于每圈净丢质量，照样掉轨道。
                     self.load.mass = 250.0;
                     self.load.rel_mass = 250.0;
+                    self.load.inbound_dv = 300.0;
                 }
                 self.sim.load = self.load;
                 self.hist.clear();
@@ -1393,7 +1423,7 @@ impl App {
                     //   250 kg = 500 N 下的可持续载荷；r = 2 = 动量中性附近；Δv入 = 自动（圆轨道推导）
                     self.load.mass = 250.0;
                     self.load.exchange = 2.0;
-                    self.load.inbound_dv = -1.0;
+                    self.load.inbound_dv = 300.0; // 兼容设施接力交付（准静态），不是 1244 的冲击工况
                 }
                 self.sim.load = self.load;
                 self.sim.duty_captures.clear();
@@ -2792,7 +2822,12 @@ const HELP_TEXT: &str = "\
           左下角块给真实 max|y| / max|z|（米）。主键拖拽旋转，双击回到默认视角。
           面外模态关着时 z 恒为 0，块里写「面外 max|z| = 0.000 m」。
 末端 2 km 绳尖居中、100 m 网格；最后一段 10 km 比视口大，所以斜着出画。
-【运营节拍】控制栏「运营节拍（等补能恢复）」= CLI 的 `--campaign-duty`：抓一件 → tip-up 抛出 →
+【运营节拍】控制栏「运营节拍（等补能恢复）」= CLI 的 `--campaign-duty`：
+          默认 r = 2、Δv入 = **300 m/s**（兼容设施接力交付的入站，准静态）：这条入站
+          与末端的速度差是几百米每秒量级，交接温和、张力留在正常带内。`Δv入 = 自动（−1）`
+          是另一种工况——载荷坐在**末端半径的圆轨道**上（520 km 处 ≈ 1244 m/s），
+          相对速度是 300 m/s 的四倍，系绳会被打到长时间贴近松弛（20 ks 里 T_hub 掉到
+          1.4–70 kN），那是冲击对比用的，不适合当运营默认。抓一件 → tip-up 抛出 →
            **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续用主站电推增推）→ 下一个 tip-down 再抓。
           节奏因此由**复原速度**决定，而不是自转周期；等超过「最长等待」记一次「复原超时」。
           与「周期作业」互斥（同时只开一个）。HUD 多一行：件数 / 平均节拍 / t/天 / 状态 / 当前 Δa。
@@ -3059,6 +3094,12 @@ fn main() -> eframe::Result<()> {
                 app.sim.duty_dvs.iter().sum::<f64>() / app.sim.duty_dvs.len() as f64
             };
             println!("运营: 每件 Δv = {:.2} m/s/圈（捕获前 → 抛载后的质心半长轴差）", dv_mean);
+            println!(
+                "运营: T_hub {:.1} … {:.1} kN（标称 {:.1} kN；贴近 0 就是接近松弛那一段）",
+                app.sim.ops_t_hub_min,
+                app.sim.ops_t_hub_max,
+                app.sim.sk.t_nominal / 1e3
+            );
 
         }
         // 可持续性预警 + 末端高度门限的事件，都在自检里打一遍（便于无窗口复核）

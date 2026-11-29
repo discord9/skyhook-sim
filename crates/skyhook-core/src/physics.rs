@@ -290,6 +290,7 @@ impl Default for SkyhookConfig {
             drag_tether_area: 200.0, // 100 km 系绳的迎风面积 200 m²（相当于 2 mm 宽的带）
             drag_hub_area: 10.0,
             drag_tip_area: 5.0,
+            climber: None, // 默认没有攀爬者：既有场景的加速度序列逐位不变
         }
     }
 }
@@ -315,6 +316,12 @@ pub struct Skyhook {
     /// 大气阻力载荷；`None` = 真空（**默认**）—— `compute_accelerations` 里整段跳过，
     /// 既有场景的加速度序列逐位不变。
     pub drag: Option<Drag>,
+    /// 滑动配重（攀爬者）的**运行态**：`s`/`s_dot` 由 `integrate` 推进。
+    /// `None`（默认）时 `compute_accelerations` / `integrate` 里整段跳过。
+    pub climber: Option<Climber>,
+    /// 攀爬者当前的**驱动加速度** `t̂·(g(r_c) − a_local)` (m/s²)，每次 `compute_accelerations`
+    /// 刷新一次，供 `integrate` 的 Verlet 半步使用（与节点的 `acc` 完全同相）。
+    pub climber_drive: f64,
     /// 自适应子步统计：`substeps[k]` = 用 n = 2^k 个子步积分的**外层步数**（k = 0..=5 ⇒
     /// n = 1..32）。平滑场景里恒为 `substeps[0] == 总步数`、其余全 0 —— 那是"子步从未
     /// 启用"的可观测证据（n = 1 走的路径与旧代码逐位相同）。
@@ -456,6 +463,8 @@ impl Skyhook {
             .map(|&t| (seg_len - t / cfg.stiffness_k).max(0.0))
             .collect();
         let t_nominal = tension_profile[0];
+        // 攀爬者坐标 `s` 的量程 = 原长之和（`s` 定义在原长坐标上，见 `Climber::s`）
+        let l_rest: f64 = rest_len.iter().sum();
 
         let mut sim = Self {
             origin,
@@ -482,6 +491,17 @@ impl Skyhook {
             } else {
                 None // 默认真空：阻力模型一个浮点运算都不做
             },
+            // 攀爬者：`None`（默认）时一个字节都不动；给了就把 `s` 钳进 [0.02L, 0.98L]
+            climber: cfg.climber.map(|c| {
+                let l = l_rest;
+                Climber {
+                    mass: c.mass,
+                    s: c.s.clamp(0.02 * l, 0.98 * l),
+                    s_dot: c.s_dot,
+                    c_brake: c.c_brake.max(0.0),
+                }
+            }),
+            climber_drive: 0.0,
             substeps: [0; 6],
         };
         sim.compute_accelerations();
@@ -558,6 +578,210 @@ impl Skyhook {
             for i in 0..n {
                 self.acc[i] = self.acc[i].add(f[i].scale(1.0 / self.mass[i]));
             }
+        }
+
+        // 6. 滑动配重（攀爬者）：反作用力 + 刷新 `climber_drive`。
+        //    `None`（默认）时整段跳过：别的项一个浮点运算都不碰。
+        if self.climber.is_some() {
+            self.apply_climber();
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // 滑动配重（攀爬者）
+    // ----------------------------------------------------------------------------------------
+
+    /// `s` 的量程端点 `[0.02L, 0.98L]`，`L = Σ rest_len`（`s` 的坐标就是原长弧长）。
+    pub fn climber_limits(&self) -> (f64, f64) {
+        let l: f64 = self.rest_len.iter().sum();
+        (0.02 * l, 0.98 * l)
+    }
+
+    /// 攀爬者所在段 `(k, α)`：`s` 落在节点 `k` 与 `k+1` 之间，`α ∈ [0,1]` 是段内比例。
+    ///
+    /// 弧长坐标建在**原长**上（`s_k = Σ_{j<k} rest_len[j]`）：拉伸不会让 `s` 漂，同一块材料
+    /// 永远对应同一个 `α`，于是"位置与速度都按 `(1−α)/α` 插值"是自洽的（没有多余项）。
+    pub fn climber_segment(&self, s: f64) -> (usize, f64) {
+        let n_seg = self.rest_len.len();
+        if n_seg == 0 {
+            return (0, 0.0);
+        }
+        let mut s_k = 0.0;
+        for k in 0..n_seg {
+            let l = self.rest_len[k];
+            if s <= s_k + l || k + 1 == n_seg {
+                let alpha = if l > 1e-12 { (s - s_k) / l } else { 0.0 };
+                return (k, alpha.clamp(0.0, 1.0));
+            }
+            s_k += l;
+        }
+        (n_seg - 1, 1.0)
+    }
+
+    /// 攀爬者的地心惯性位置 (m)；没有攀爬者时 `None`。
+    pub fn climber_pos(&self) -> Option<Vec3> {
+        let c = self.climber?;
+        let (k, alpha) = self.climber_segment(c.s);
+        let p = self.rel_pos[k]
+            .scale(1.0 - alpha)
+            .add(self.rel_pos[k + 1].scale(alpha));
+        Some(self.origin.add(p))
+    }
+
+    /// 攀爬者的惯性速度 (m/s) = 两相邻节点速度的插值（精确约束 ⇒ 没有额外项）。
+    pub fn climber_vel(&self) -> Option<Vec3> {
+        let c = self.climber?;
+        let (k, alpha) = self.climber_segment(c.s);
+        Some(
+            self.vel[k]
+                .scale(1.0 - alpha)
+                .add(self.vel[k + 1].scale(alpha)),
+        )
+    }
+
+    /// 攀爬者处的**系绳材料加速度** `a_local` (m/s²)：两相邻节点最终加速度的插值。
+    pub fn climber_local_acc(&self) -> Option<Vec3> {
+        let c = self.climber?;
+        let (k, alpha) = self.climber_segment(c.s);
+        Some(
+            self.acc[k]
+                .scale(1.0 - alpha)
+                .add(self.acc[k + 1].scale(alpha)),
+        )
+    }
+
+    /// 制动耗散功率 (W)：`c_brake·ṡ²`（攀爬者引入的唯一非保守项，纯汇）。
+    pub fn climber_brake_power(&self) -> f64 {
+        match self.climber {
+            Some(c) => c.c_brake * c.s_dot * c.s_dot,
+            None => 0.0,
+        }
+    }
+
+    /// 攀爬者的反作用力 + 驱动加速度（`compute_accelerations` 的第 6 步）。
+    ///
+    /// 记 `w = (1−α, α)`、`a_L = Σ w_i a_i`（攀爬者位置上的系绳材料加速度）、`g_c` = 攀爬者
+    /// 位置上的**同一个**二体引力。约束要求攀爬者的加速度就是 `a_L`，所以系绳必须对它施加
+    /// `f = m_c (a_L − g_c)`；攀爬者对系绳的反作用力 `−f = m_c (g_c − a_L)` 按 `w` 分给两个
+    /// 相邻节点（`R_k = w_0·ΣR`，`R_{k+1} = w_1·ΣR`，力的分配再用各自的质量换成加速度）。
+    ///
+    /// `a_L` 里含反作用力自己（反作用力改了节点加速度），所以这是**隐式**的。把
+    /// `a_L = a_L⁰ + β·ΣR`（`β = Σ w_i²/m_i`）代进去解一次就得到闭式：
+    ///
+    /// ```text
+    /// ΣR = m_c·(g_c − a_L⁰) / (1 + m_c·β)      a_L⁰ = 未加反作用力时的插值加速度
+    /// ```
+    ///
+    /// 一行除法、没有迭代、没有弹簧。它使总动量**精确守恒**：
+    ///
+    /// ```text
+    /// Σ m_i a_i + m_c a_L = (Σ m_i a_i⁰ + ΣR) + m_c (a_L⁰ + β ΣR)
+    ///                     = Σ m_i a_i⁰ + ΣR·(1 + m_c β) + m_c a_L⁰
+    ///                     = Σ m_i a_i⁰ + m_c g_c          ← 全部外力（节点外力 + 攀爬者重力）
+    /// ```
+    ///
+    /// 即任务书里的 `−m_c·(g − a_climber)`，`a_climber` 取**加上反作用力之后**的 `a_L`
+    /// （闭式已经把这个自依赖解掉了）；少掉这个 `1 + m_c β` 因子，反作用力会大出
+    /// `m_c/m_node` 的量级，动量不再守恒（单元测试 `climber_momentum_exact` 钉住这条）。
+    fn apply_climber(&mut self) {
+        self.climber_drive = 0.0;
+        let c = match self.climber {
+            Some(c) => c,
+            None => return,
+        };
+        let n = self.rel_pos.len();
+        if n < 2 || !(c.mass > 0.0) || !c.mass.is_finite() {
+            return;
+        }
+        let (k, alpha) = self.climber_segment(c.s);
+        let (w0, w1) = (1.0 - alpha, alpha);
+        let (m0, m1) = (self.mass[k], self.mass[k + 1]);
+        if !(m0 > 0.0 && m1 > 0.0) {
+            return;
+        }
+        let d = self.rel_pos[k + 1].sub(self.rel_pos[k]);
+        let len = d.norm();
+        if !(len > 1e-9) {
+            return; // 退化段：没有切向可言，这一步不加力（也绝不会出现在正常状态里）
+        }
+        let t_hat = d.scale(1.0 / len);
+
+        // 攀爬者的位置与它自己的重力（与节点用的同一个二体引力）
+        let r_c = self.origin.add(
+            self.rel_pos[k]
+                .scale(w0)
+                .add(self.rel_pos[k + 1].scale(w1)),
+        );
+        let rn = r_c.norm();
+        let g_c = if rn > 1.0 {
+            r_c.scale(-MU / (rn * rn * rn))
+        } else {
+            Vec3::default()
+        };
+
+        // 未加反作用力时的插值加速度 a_L⁰
+        let a0 = self.acc[k].scale(w0).add(self.acc[k + 1].scale(w1));
+        let beta = w0 * w0 / m0 + w1 * w1 / m1;
+
+        // 攀爬者受到的重力不平衡 `m_c(g_c − a_c)`（`a_c` = 攀爬者的实际加速度）分成两半：
+        //   * **沿绳**那一半 `t̂·(g_c − a_c)` 被滑动方程花掉（它改变的是 `ṡ`，不是系绳），
+        //     代入滑动方程后只剩**制动力** `−c_brake·ṡ` 留在系绳上 —— 它的反作用就是
+        //     `+c_brake·ṡ`（把系绳往攀爬者滑动的方向拖）。这一项才是"阻尼器"的真身：
+        //     没有它，制动只耗散攀爬者自己的滑动动能，系绳一点力都感觉不到。
+        //   * 法向那一半是约束反力，按 `w` 分给两个相邻节点（隐式闭式，见上）。
+        let f = g_c.sub(a0).scale(c.mass); // 总不平衡力 (N)
+        let f_par = t_hat.scale(f.dot(t_hat));
+        let r_tot = f
+            .sub(f_par)
+            .scale(1.0 / (1.0 + c.mass * beta))
+            .add(t_hat.scale(c.c_brake * c.s_dot)); // ΣR (N)
+
+        self.acc[k] = self.acc[k].add(r_tot.scale(w0 / m0));
+        self.acc[k + 1] = self.acc[k + 1].add(r_tot.scale(w1 / m1));
+
+        // 驱动：用**加上反作用力之后**的 a_L，`s̈ = t̂·(g_c − a_L) − (c_brake/m_c)·ṡ`
+        // （制动那一项在 `integrate` 里用梯形公式隐式处理，所以这里只存驱动部分）
+        let a_local = self.acc[k].scale(w0).add(self.acc[k + 1].scale(w1));
+        self.climber_drive = t_hat.dot(g_c.sub(a_local));
+    }
+
+    /// 攀爬者的半个速度更新（Verlet 的 kick 半段，`half_dt = ½·dt`）。
+    ///
+    /// 制动项用**梯形（Crank–Nicolson）**公式而不是显式减：
+    /// `ṡ ← (ṡ + ½dt·drive)/(1 + ½dt·γ)`，`γ = c_brake/m_c`。对线性阻尼这是二阶精确、
+    /// 无条件稳定的解；显式写法在 `γ·dt > 2` 时直接发散（`c_brake = 1e6`、`m_c = 1 t`、
+    /// `dt = 0.01` 时 `γ·dt = 1e4`），而"强制动把攀爬者钉住"这条验收恰好要求那么大的
+    /// `c_brake`。这不是把物理改软：线性阻尼项的解被算准了，`γ = 0` 时它逐位退化成
+    /// `ṡ += ½dt·drive`（与节点的半步完全同一个运算序列）。
+    fn climber_kick(&mut self, half_dt: f64) {
+        if let Some(mut c) = self.climber {
+            if !(c.mass > 0.0) {
+                return;
+            }
+            let gamma = c.c_brake / c.mass;
+            c.s_dot = (c.s_dot + half_dt * self.climber_drive) / (1.0 + half_dt * gamma);
+            self.climber = Some(c);
+        }
+    }
+
+    /// 攀爬者的漂移 + 端点钳位：撞到 `[0.02L, 0.98L]` 就停下并清掉朝外的 `ṡ`
+    /// （完全非弹性，不反弹）。
+    fn climber_drift(&mut self, dt: f64) {
+        if let Some(mut c) = self.climber {
+            let (lo, hi) = self.climber_limits();
+            c.s += c.s_dot * dt;
+            if c.s >= hi {
+                c.s = hi;
+                if c.s_dot > 0.0 {
+                    c.s_dot = 0.0;
+                }
+            } else if c.s <= lo {
+                c.s = lo;
+                if c.s_dot < 0.0 {
+                    c.s_dot = 0.0;
+                }
+            }
+            self.climber = Some(c);
         }
     }
 
@@ -737,10 +961,21 @@ impl Skyhook {
     /// Velocity Verlet 辛积分 + 浮动原点重定位（一个物理子步）
     fn integrate(&mut self, dt: f64) {
         let n = self.rel_pos.len();
+        // 0. 攀爬者的半步速度更新（与节点同相：先半步、再漂移）。
+        //    `None`（默认）时是一个空调用，浮点运算序列一个不差。
+        if self.climber.is_some() {
+            self.climber_kick(0.5 * dt);
+        }
+
         // 1. 半步速度更新 & 位置更新
         for i in 0..n {
             self.vel[i] = self.vel[i].add(self.acc[i].scale(0.5 * dt));
             self.rel_pos[i] = self.rel_pos[i].add(self.vel[i].scale(dt));
+        }
+
+        // 1b. 攀爬者的位置更新（沿 `s` 的漂移 + 端点钳位）
+        if self.climber.is_some() {
+            self.climber_drift(dt);
         }
 
         // 2. 浮动原点对齐到节点0
@@ -754,6 +989,10 @@ impl Skyhook {
         self.compute_accelerations();
         for i in 0..n {
             self.vel[i] = self.vel[i].add(self.acc[i].scale(0.5 * dt));
+        }
+        // 3b. 攀爬者的后半步速度（用新的 drive）
+        if self.climber.is_some() {
+            self.climber_kick(0.5 * dt);
         }
     }
 
@@ -978,5 +1217,175 @@ mod tests {
             "全系统阻力 {total:e} N 不在 1e-3..2e-2 N 的手算量级里"
         );
         assert!(sim.drag_power() < 0.0, "阻力功率必须是负的（纯汇）");
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // 滑动配重（攀爬者）
+    // ----------------------------------------------------------------------------------------
+
+    /// 带攀爬者的平衡态（`frac` 是初始位置占名义总长的比例）
+    fn sim_with_climber(mass: f64, brake: f64, frac: f64) -> Skyhook {
+        let mut cfg = SkyhookConfig::default();
+        let s0 = frac * cfg.total_len;
+        cfg.climber = Some(Climber {
+            mass,
+            s: s0,
+            s_dot: 0.0,
+            c_brake: brake,
+        });
+        Skyhook::new(&cfg)
+    }
+
+    /// 关掉攀爬者 = 不存在：`None` 时加速度序列与"从来没有这颗质点"逐位相同，
+    /// 并且 `s`/`ṡ` 不会被任何一步碰到。
+    #[test]
+    fn climber_off_is_bit_identical() {
+        let cfg = SkyhookConfig::default();
+        assert!(cfg.climber.is_none(), "攀爬者必须默认关闭");
+        let mut a = Skyhook::new(&cfg);
+        let mut b = Skyhook::new(&cfg);
+        for _ in 0..100 {
+            a.step(0.01);
+            b.step(0.01);
+        }
+        assert!(a.climber.is_none());
+        assert_eq!(a.climber_drive, 0.0, "没有攀爬者时驱动量必须恒为 0");
+        for i in 0..a.acc.len() {
+            assert_eq!(a.acc[i].x.to_bits(), b.acc[i].x.to_bits());
+            assert_eq!(a.acc[i].y.to_bits(), b.acc[i].y.to_bits());
+            assert_eq!(a.vel[i].x.to_bits(), b.vel[i].x.to_bits());
+            assert_eq!(a.rel_pos[i].x.to_bits(), b.rel_pos[i].x.to_bits());
+        }
+    }
+
+    /// 反作用力必须让**总动量逐位守恒**：
+    /// `Σ m_i a_i + m_c·a_L == Σ m_i g_i + F_thrust + m_c·g_c`（差值只剩舍入）。
+    ///
+    /// 这条是把 `R = m_c(g_c − a_L)/(1 + m_c β)` 里的 `1 + m_c β` 钉死的：
+    /// 少了它，残差就是 `m_c β·|R|` 量级（这组参数下 ~1e3 N，不是舍入）。
+    #[test]
+    fn climber_momentum_exact() {
+        let mut cfg = SkyhookConfig::default();
+        // 故意用重攀爬者（5 t，与内部节点 2.22 t 同量级）+ 非零 ṡ + 非平衡态
+        cfg.climber = Some(Climber {
+            mass: 5_000.0,
+            s: 40_000.0,
+            s_dot: 3.0,
+            c_brake: 1.0e4,
+        });
+        let mut sim = Skyhook::new(&cfg);
+        sim.capture_payload(2_000.0, Vec3::xy(-40.0, 30.0));
+        sim.hub_thrust = Vec3::xy(123.0, -45.0);
+        sim.step(0.01);
+
+        let c = sim.climber.unwrap();
+        let n = sim.rel_pos.len();
+        let (mut lhs, mut rhs) = (Vec3::default(), sim.hub_thrust.add(sim.tip_thrust));
+        for i in 0..n {
+            lhs = lhs.add(sim.acc[i].scale(sim.mass[i]));
+            let r = sim.origin.add(sim.rel_pos[i]);
+            let rn = r.norm();
+            rhs = rhs.add(r.scale(-MU * sim.mass[i] / (rn * rn * rn)));
+        }
+        lhs = lhs.add(sim.climber_local_acc().unwrap().scale(c.mass));
+        let r_c = sim.climber_pos().unwrap();
+        let rn = r_c.norm();
+        rhs = rhs.add(r_c.scale(-MU * c.mass / (rn * rn * rn)));
+
+        let res = lhs.sub(rhs).norm();
+        let scale = lhs.norm().max(1.0);
+        assert!(
+            res <= 1e-9 * scale,
+            "总动量残差 {res:e} N（相对 {:e}）—— 反作用力没有守恒",
+            res / scale
+        );
+    }
+
+    /// **验收 1**：无制动自由滑动 —— 攀爬者必须向**末端**（远离质心）滑出去并停在 0.98L。
+    ///
+    /// 判据方向来自物理：局部驱动加速度是 `t̂·(g − a_local)`，在平衡态里它等于
+    /// `ω²(s − s_cm) + [重力梯度]`；本配置 `ω² = 2.25e-4 s⁻²`、重力梯度
+    /// `2μg/r³ ≈ 3.5e-7 s⁻²`（径向），离心项大 3 个数量级 ⇒ 一定向外滑。
+    #[test]
+    fn climber_free_slide_goes_outward_to_the_stop() {
+        let mut sim = sim_with_climber(1_000.0, 0.0, 0.5);
+        let dt = 0.01;
+        let (lo, hi) = sim.climber_limits();
+        let s0 = sim.climber.unwrap().s;
+        let mut t_hit: Option<f64> = None;
+        let mut s_min = s0;
+        for i in 0..40_000 {
+            sim.step(dt);
+            let c = sim.climber.unwrap();
+            if c.s < s_min {
+                s_min = c.s;
+            }
+            if t_hit.is_none() && c.s >= hi {
+                t_hit = Some((i + 1) as f64 * dt);
+            }
+        }
+        let c = sim.climber.unwrap();
+        eprintln!(
+            "自由滑动: s0 = {:.1} m ({:.3}L), 400 s 后 s = {:.1} m ({:.4}L), ṡ = {:+.3} m/s, \
+             到达 0.98L 用时 {:?} s, 全程 s 最小 {:.1} m",
+            s0,
+            s0 / hi * 0.98,
+            c.s,
+            c.s / (hi / 0.98),
+            c.s_dot,
+            t_hit,
+            s_min
+        );
+        assert!(s_min > 0.49 * lo / 0.02 - 1.0, "不该向内跑：最小 s = {s_min}");
+        assert!(c.s >= 0.98 * hi / 0.98 - 1e-6, "400 s 内必须贴上 0.98L 端点");
+        let t = t_hit.expect("必须记录到达端点的时间");
+        assert!(t < 400.0, "到达端点用了 {t} s，太慢");
+    }
+
+    /// **验收 2**：强制动必须把攀爬者摁在初始位置附近（几个百分点以内）。
+    #[test]
+    fn climber_strong_brake_holds_position() {
+        let s0 = 0.5 * SkyhookConfig::default().total_len;
+        for mass in [1_000.0, 5_000.0] {
+            let mut sim = sim_with_climber(mass, 1.0e6, 0.5);
+            let mut drift: f64 = 0.0;
+            for _ in 0..30_000 {
+                sim.step(0.01);
+                let c = sim.climber.unwrap();
+                drift = drift.max((c.s - s0).abs());
+            }
+            let c = sim.climber.unwrap();
+            eprintln!(
+                "强制动 1e6: m_c = {mass:.0} kg → 300 s 内 |Δs| 最大 {:.3} m（{:.5}% L），\
+                 末态 {:.3} m，ṡ = {:+.3e} m/s",
+                drift,
+                100.0 * drift / s0,
+                c.s - s0,
+                c.s_dot
+            );
+            assert!(
+                drift < 0.03 * s0,
+                "强制动下漂了 {drift} m = {:.2}% L，超过「几个百分点」",
+                100.0 * drift / s0
+            );
+        }
+    }
+
+    /// 端点必须**完全非弹性**（不反弹）：从 0.98L 以外打进去，`ṡ` 立刻归零，
+    /// 之后 `s` 不许越过端点再弹回来。
+    #[test]
+    fn climber_stop_is_inelastic() {
+        let mut sim = sim_with_climber(1_000.0, 0.0, 0.5);
+        let (_, hi) = sim.climber_limits();
+        // 直接把攀爬者摆到端点外、给一个朝外的速度：一步之后必须被钳住
+        if let Some(mut c) = sim.climber {
+            c.s = hi + 10.0;
+            c.s_dot = 5.0;
+            sim.climber = Some(c);
+        }
+        sim.step(0.01);
+        let c = sim.climber.unwrap();
+        assert!(c.s <= hi, "s = {} 越过上端点 {hi}", c.s);
+        assert!(c.s_dot <= 1.0, "反弹了：ṡ = {}", c.s_dot);
     }
 }
