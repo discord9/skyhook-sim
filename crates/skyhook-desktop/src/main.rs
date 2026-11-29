@@ -120,6 +120,15 @@ struct Snap {
     tip_mass: f64,
 }
 
+/// 入站:出站比的显示形式：`1:2` / `1:0`（单向）/ `1:0.25`。
+fn ratio_label(r: f64) -> String {
+    if (r - r.round()).abs() < 1e-9 {
+        format!("1:{:.0}", r)
+    } else {
+        format!("1:{:.2}", r)
+    }
+}
+
 /// 质心轨道的半长轴 (m)：`a = 1 / (2/r − v²/μ)`。`--campaign-duty` 的复原判据就是它。
 fn sma_of(cm: Vec3, cmv: Vec3) -> f64 {
     let r = cm.norm();
@@ -300,6 +309,10 @@ struct Load {
     duty_wait_s: f64,
     /// 主站电推限幅 (N)：CLI 的 `--thrust`，默认 500
     thrust_n: f64,
+    /// 入站:出站质量比 `r = m_in / m_out`（CLI 的 `--campaign-exchange`）。0 = 单向 = 今天的行为。
+    exchange: f64,
+    /// 入站相对速度 (m/s)（CLI 的 `--inbound-dv`）：−1 = 自动（末端半径上的圆轨道），>= 0 = 就用它
+    inbound_dv: f64,
 }
 
 impl Default for Load {
@@ -316,6 +329,8 @@ impl Default for Load {
             duty_band_km: 1.0,
             duty_wait_s: 20_000.0,
             thrust_n: 500.0,
+            exchange: 0.0,
+            inbound_dv: -1.0,
         }
     }
 }
@@ -378,6 +393,11 @@ struct Sim {
     /// 当前这次复原是否已超时 / 累计超时次数
     duty_timeout: bool,
     duty_timeouts: usize,
+    /// 每件载荷的 Δv (m/s/圈)：与 CLI 同一套记账 `½·v_cm·|Δa|/a`（捕获前 vs 抛载后）
+    duty_dvs: Vec<f64>,
+    /// 本次捕获前的质心半长轴 / |v_cm|（Δv 记账用）
+    duty_a_pre: f64,
+    duty_v_pre: f64,
 }
 
 impl Sim {
@@ -424,7 +444,8 @@ impl Sim {
             cm_count: 0,
             max_v_node: 0.0,
             duty_state: 0,
-            duty_next_capture_t: 0.0,
+            // 首次捕获窗口 = π/ω（与 CLI 的 `next_capture_t` 同一约定），之后由复原时刻决定
+            duty_next_capture_t: std::f64::consts::PI / cfg.omega,
             duty_release_t: 0.0,
             duty_since_capture: 0,
             duty_a_target: sma_of(cm0, vcm0),
@@ -433,6 +454,9 @@ impl Sim {
             duty_delivered: 0,
             duty_timeout: false,
             duty_timeouts: 0,
+            duty_dvs: Vec::new(),
+            duty_a_pre: 0.0,
+            duty_v_pre: 0.0,
         };
         // `--oop` 或 `--bare` 都注入 Phase B 的零净动量法向冲量（bare 就是 Phase B 的完整配置）
         if oop || bare {
@@ -445,6 +469,45 @@ impl Sim {
             sim.payload += load.mass;
         }
         sim
+    }
+
+    /// 入站载荷在末端处的相对速度（与 CLI `--inbound-dv` 同一条推导）：
+    ///   * `Load.inbound_dv >= 0`：纯切向顺行、模长就是它（干净的交接，不含径向分量）；
+    ///   * −1：**末端所在半径上的圆轨道**速度减掉末端速度 —— `v_circ(r_tip)·t̂ − v_tip`。
+    /// `t̂ = ẑ × r̂` 是顺行切向。全部从当前状态算出来，不虚构转移轨道。
+    fn inbound_rel_vel(&self) -> Vec3 {
+        let tip = NODES - 1;
+        let r = self.sk.origin.add(self.sk.rel_pos[tip]);
+        let rn = r.norm();
+        let rhat = r.scale(1.0 / rn);
+        let that = Vec3::new(0.0, 0.0, 1.0).cross(rhat);
+        if self.load.inbound_dv >= 0.0 {
+            that.scale(self.load.inbound_dv)
+        } else {
+            that.scale((MU / rn).sqrt()).sub(self.sk.vel[tip])
+        }
+    }
+
+    /// tip-down 捕获 = CLI `exchange_catch` 的同款**双向交换**（真实的加质 + 动量事件）：
+    ///   1. `r = 0`：逐位等于旧行为 —— 直接按 `(-40, +30, dz)` 的捕获误差抓 `m_out`；
+    ///   2. `r > 0`：先抓入站 `m_in = r·m_out`（相对速度 = 上一条的推导值）；
+    ///      `r > 1` 时多出来的 `(r−1)·m_out` 立刻在底部就地放出（零相对速度）；
+    ///      `r < 1` 时缺的 `(1−r)·m_out` 按老规矩用捕获误差挂上来（= 出站那件货自己）；
+    ///   3. 末端最后带着 `m_out` 去 tip-up 抛。捕获误差只作用在**出站**那部分上。
+    fn catch_outbound(&mut self, m_out: f64) {
+        let r = self.load.exchange.max(0.0);
+        if r <= 0.0 {
+            self.sk.capture_payload(m_out, Vec3::new(-40.0, 30.0, self.load.dz));
+            return;
+        }
+        let m_in = r * m_out;
+        let dv_in = self.inbound_rel_vel();
+        self.sk.capture_payload(m_in, dv_in);
+        if m_in > m_out {
+            self.sk.release_payload(m_in - m_out, Vec3::default());
+        } else if m_in < m_out {
+            self.sk.capture_payload(m_out - m_in, Vec3::new(-40.0, 30.0, self.load.dz));
+        }
     }
 
     /// RFC-0002 §3 Phase B 的确定性扰动：`Δv_tip = +n̂·1 m/s`、`Δv_hub = −n̂·1·m_tip/m_hub`。
@@ -495,7 +558,7 @@ impl Sim {
                 self.seq_down_armed = false;
                 let m = self.load.mass;
                 if m > 0.0 {
-                    self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
+                    self.catch_outbound(m);
                     self.captured = true;
                     self.payload += m;
                     self.seq_k += 1;
@@ -532,7 +595,11 @@ impl Sim {
                     if self.t >= self.duty_next_capture_t && self.sk.tip_radial_alignment() < -0.999 {
                         let m = self.load.mass;
                         if m > 0.0 {
-                            self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
+                            // Δv 记账：捕获**之前**取质心状态（捕获会改它）
+                            let (cmp, vcmp, _, _) = self.sk.diagnostics();
+                            self.duty_a_pre = sma_of(cmp, vcmp);
+                            self.duty_v_pre = vcmp.norm();
+                            self.catch_outbound(m);
                             self.captured = true;
                             self.payload += m;
                             self.duty_captures.push(self.t);
@@ -559,6 +626,14 @@ impl Sim {
                         self.duty_delivered += 1;
                         self.duty_release_t = self.t;
                         self.duty_state = 2;
+                        // Δv (m/s/圈)：抛载**之后**的质心半长轴才是这一圈的终点（与 CLI 同式）
+                        let (cmp, vcmp, _, _) = self.sk.diagnostics();
+                        let a_post = sma_of(cmp, vcmp);
+                        if self.duty_a_pre > 0.0 {
+                            self.duty_dvs.push(
+                                0.5 * self.duty_v_pre * ((a_post - self.duty_a_pre) / self.duty_a_pre).abs(),
+                            );
+                        }
                         let (cm, _, _, _) = self.sk.diagnostics();
                         println!(
                             "运营: 第 {} 件抛载 t = {:.1} s · 质心高度 {:.1} km",
@@ -1003,14 +1078,21 @@ impl App {
             _ => "等待窗口",
         };
         let target_km = (self.sim.duty_a_target - R_EARTH) / 1e3;
-        // 一行、按用户给的字段顺序：件数 · 平均节拍 · t/天 · 状态 · 当前 Δa
+        let dv_mean = if self.sim.duty_dvs.is_empty() {
+            0.0
+        } else {
+            self.sim.duty_dvs.iter().sum::<f64>() / self.sim.duty_dvs.len() as f64
+        };
+        // 一行、按用户给的字段顺序：件数 · 平均节拍 · t/天 · 状态 · 当前 Δa · 交换 · Δv
         format!(
-            "运营：第 {} 件 · 节拍 {:.0} s · {:.2} t/天 · 状态 {} · 当前 Δa = {:+.2} km",
+            "运营：第 {} 件 · 节拍 {:.0} s · {:.2} t/天 · 状态 {} · 当前 Δa = {:+.2} km · 交换 {} · Δv {:.2} m/s/圈",
             self.sim.duty_delivered,
             cadence,
             t_day,
             status,
             s.a_alt - target_km,
+            ratio_label(self.load.exchange),
+            dv_mean,
         )
     }
 
@@ -1090,6 +1172,24 @@ impl App {
                 .on_hover_text("捕获速度误差的法向（z）分量，对应 CLI 的 --capture-dz。默认 0 与旧行为逐位一致。");
             ui.add(egui::DragValue::new(&mut self.load.rel_mass).speed(50.0).range(0.0..=5000.0)
                 .prefix("抛载 ").suffix(" kg"));
+            // 双向交换（只在运营节拍 / 周期作业时才有意义）：入站:出站比 + 入站相对速度
+            if self.load.duty || self.load.seq {
+                ui.add(egui::DragValue::new(&mut self.load.exchange).speed(0.25).range(0.0..=4.0)
+                    .prefix("r ").custom_formatter(|v, _| format!("{:.2}", v)))
+                    .on_hover_text(
+                        "入站:出站质量比 r = m_in / m_out（CLI 的 --campaign-exchange）。\n\
+                         0 = 单向（今天的行为）；tip-down 抓入站 r×抛载质量，r>1 时多出来的\n\
+                         (r−1)×抛载质量在底部就地放出，剩下的抛载质量带到 tip-up 抛出。\n\
+                         **动量中性大约在 r ≈ 2.3**（入站在 1244 m/s 下带来的动量正好补上抛载拿走的）。");
+                ui.add(egui::DragValue::new(&mut self.load.inbound_dv).speed(10.0).range(-1.0..=2000.0)
+                    .prefix("Δv入 ").suffix(" m/s"))
+                    .on_hover_text(
+                        "入站载荷在末端处的相对速度（CLI 的 --inbound-dv）。\n\
+                         −1 = 自动：末端所在半径上的**圆轨道**速度减掉末端速度（520 km 处约 1244 m/s）；\n\
+                         ≥ 0 = 纯切向顺行、模长就是它。");
+                self.sim.load.exchange = self.load.exchange;
+                self.sim.load.inbound_dv = self.load.inbound_dv;
+            }
             ui.separator();
             let mut mode = self.sim.mode;
             for m in [Mode::Short, Mode::Long] {
@@ -1162,6 +1262,7 @@ impl App {
             self.sim.load.dz = self.load.dz;
             self.sim.load.rel_mass = self.load.rel_mass;
             self.sim.load.thrust_n = self.load.thrust_n;
+
             self.sim.load.auto = self.load.auto;
             self.sim.auto_capture = self.load.auto;
             if ui.checkbox(&mut self.load.initial, "初始带载").changed() {
@@ -2545,6 +2646,17 @@ fn main() -> eframe::Result<()> {
             load.duty_wait_s = v.max(1.0);
         }
     }
+    // `--exchange <r>`：入站:出站质量比（0 = 单向）。`--inbound-dv <m/s>`：−1 = 自动（圆轨道推导）
+    if let Some(i) = args.iter().position(|a| a == "--exchange") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.exchange = v.clamp(0.0, 4.0);
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--inbound-dv") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.inbound_dv = v.max(-1.0);
+        }
+    }
     if let Some(i) = args.iter().position(|a| a == "--thrust") {
         if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
             load.thrust_n = v.clamp(1.0, 1.0e5);
@@ -2689,7 +2801,7 @@ fn main() -> eframe::Result<()> {
                 app.sim.duty_waits.iter().sum::<f64>() / app.sim.duty_waits.len() as f64
             };
             println!(
-                "运营: 抛载 {} 件 · 平均节拍 {:.1} s · 吞吐 {:.2} t/天 · 平均复原等待 {:.0} s · 复原超时 {} 次 · 载荷 {:.0} kg · 推力 {:.0} N · 收敛带 ±{:.1} km",
+                "运营: 抛载 {} 件 · 平均节拍 {:.1} s · 吞吐 {:.2} t/天 · 平均复原等待 {:.0} s · 复原超时 {} 次 · 载荷 {:.0} kg · 推力 {:.0} N · 收敛带 ±{:.1} km · 交换 {} · Δv入站 {}",  // 下面再补一行 Δv 均值
                 app.sim.duty_delivered,
                 cadence,
                 t_day,
@@ -2697,8 +2809,16 @@ fn main() -> eframe::Result<()> {
                 app.sim.duty_timeouts,
                 app.load.mass,
                 app.load.thrust_n,
-                app.load.duty_band_km
+                app.load.duty_band_km,
+                ratio_label(app.load.exchange),
+                if app.load.inbound_dv >= 0.0 { format!("{:.0} m/s", app.load.inbound_dv) } else { "自动".to_string() }
             );
+            let dv_mean = if app.sim.duty_dvs.is_empty() {
+                0.0
+            } else {
+                app.sim.duty_dvs.iter().sum::<f64>() / app.sim.duty_dvs.len() as f64
+            };
+            println!("运营: 每件 Δv = {:.2} m/s/圈（捕获前 → 抛载后的质心半长轴差）", dv_mean);
         }
         if let Some(reason) = app.sim.fault.clone() {
             println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
