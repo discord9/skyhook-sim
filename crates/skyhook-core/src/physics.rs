@@ -97,6 +97,13 @@ pub struct SkyhookConfig {
     pub omega: f64,
     pub hub_mass: f64,
     pub tip_mass: f64,
+    /// 末端**物理保底质量** (kg)：抓取机构 + 绞盘 + 结构，抛载不能把它扔掉。
+    ///
+    /// 旧的 `release_payload` 把末端钳在 1 kg —— 那不是物体，而是数值奇点：1 kg 节点配上
+    /// 阻尼支路 `c·ṡ`（c = 200 N·s/m）在松弛冲击下可以到 3.3e6 N，半步就是 16 km/s，
+    /// 直接击穿显式积分稳定界（见 `substep_count` 的长注释）。真实末端有抓取机构、
+    /// 绞盘和结构，200 kg 是一个保守的工程下限，也把最刚模态的 CFL 数留在安全区。
+    pub min_tip_mass: f64,
     pub tether_mass: f64,
     pub stiffness_k: f64,
     pub damping_c: f64,
@@ -111,6 +118,7 @@ impl Default for SkyhookConfig {
             omega: 0.015,          // rad/s (末端线速度约 1.5 km/s)
             hub_mass: 50_000.0,    // 50 t
             tip_mass: 5_000.0,     // 5 t
+            min_tip_mass: 200.0,   // 抓取机构 + 绞盘 + 结构，抛载不能把它扔掉
             tether_mass: 20_000.0, // 20 t
             stiffness_k: 20_000.0, // 单段等效刚度 EA/l0 (N/m)
             damping_c: 200.0,      // 微弱材料内阻尼 (N*s/m)
@@ -125,6 +133,9 @@ pub struct Skyhook {
     pub vel: Vec<Vec3>,       // 各节点惯性系速度 (m/s)
     pub acc: Vec<Vec3>,       // 各节点惯性系加速度 (m/s^2)
     pub mass: Vec<f64>,       // 各节点质量 (kg)
+    /// 末端节点的质量保底 (kg)，取自 `SkyhookConfig::min_tip_mass`；`release_payload`
+    /// 不会把末端打到这个值以下（抓取机构 + 绞盘 + 结构是系绳的一部分，抛不掉）。
+    pub min_tip_mass: f64,
     pub rest_len: Vec<f64>,   // 各段原长 (m)
     pub k: f64,               // 轴向刚度
     pub c: f64,               // 内阻尼
@@ -145,8 +156,10 @@ pub struct Skyhook {
 // 复现场景 `skyhook-desktop --selftest 400 --seq 1`（重复捕获/抛载）。在崩溃前后的每一步
 // 逐段/逐节点记下三个候选量，看哪个先到临界。失效发生在 t = 982.83 s（某节点 |v| = 95.2
 // km/s，质心仍然健康）；同一段窗口里的"起飞标志"是：t = 888.85 s 第 2 次抛载把末端打到
-// `release_payload` 的 1 kg 下限、t = 951.94 s 末端速度第一次越过 9.5 km/s（健康末端约
-// 9.06 km/s = 质心 7.5 + 自转 1.5）、t = 980.94 s 越过 20 km/s。
+// `release_payload` 的 1 kg 下限（**历史记录**：现在那个下限已经是
+// `SkyhookConfig::min_tip_mass` = 200 kg，所以这条路径不再可达、整套数字是在 1 kg 时代
+// 量出来的）、t = 951.94 s 末端速度第一次越过 9.5 km/s（健康末端约 9.06 km/s = 质心 7.5 +
+// 自转 1.5）、t = 980.94 s 越过 20 km/s。下面的 `γ·dt` 分析仍然是子步判据的依据。
 //
 //   A. 相对法向速度 × dt / 原长  `max |ṡ|·dt/l0`（"一步走掉几成原长"）
 //      全程最大只有 **0.0304**；第一次超过 1e-2 已经是 t = 979.47 s —— 比起飞晚 27 s、
@@ -279,6 +292,7 @@ impl Skyhook {
             vel,
             acc: vec![Vec3::default(); n],
             mass,
+            min_tip_mass: cfg.min_tip_mass,
             rest_len,
             k: cfg.stiffness_k,
             c: cfg.damping_c,
@@ -538,17 +552,35 @@ impl Skyhook {
     ///   ⇒  v_new = v_tip − (m_p / m_rem)·dv
     /// ```
     ///
-    /// 其中 `m_rem = max(m_tip − m_p, 1 kg)`（与旧版同样的 1 kg 下限）。这与捕获侧完全对称：
-    /// 捕获是 `v_new = (m_tip·v_tip + m_p·(v_tip + dv)) / (m_tip + m_p)`，抛载则因为质量转移
+    /// 其中 `m_rem = max(m_tip − m_p, min_tip_mass)`：剩余末端不会被打到 200 kg 以下
+    /// （抓取机构 + 绞盘 + 结构是系绳自己的质量，抛不掉）。这与捕获侧完全对称：捕获是
+    /// `v_new = (m_tip·v_tip + m_p·(v_tip + dv)) / (m_tip + m_p)`，抛载则因为质量转移
     /// 方向相反，剩下的系绳被**反向**推一下，量级 `(m_p/m_rem)·|dv|`。
     ///
     /// `dv_error = 0` 时 `v_new = v_tip − 0 = v_tip`，逐位等于旧行为（剩下的系绳速度连续、
     /// 只少掉这部分质量）；单边约束下卸载波仍会向上游传播，末端张力阶跃下跌。
-    pub fn release_payload(&mut self, payload_mass: f64, dv_error: Vec3) {
+    ///
+    /// # 返回值
+    /// **实际离开的末端质量 (kg)**。请求量被保底钳掉时 `返回值 < payload_mass`，调用方
+    /// 可以据此打印缺口（CLI 就打印「请求抛载 X kg，实际 Y kg（末端保底 200 kg）」）；
+    /// 未触底时返回值逐位等于 `payload_mass`，旧调用方忽略它即可（行为不变）。
+    /// 若末端本身已经不比保底重，则一个字节都不改、返回 0。
+    pub fn release_payload(&mut self, payload_mass: f64, dv_error: Vec3) -> f64 {
         let tip = self.mass.len() - 1;
-        let m_rem = (self.mass[tip] - payload_mass).max(1.0);
-        self.vel[tip] = self.vel[tip].sub(dv_error.scale(payload_mass / m_rem));
+        // 未触底的分支逐位沿用旧式：m_rem = m_tip − payload_mass、dv 系数 = payload_mass/m_rem。
+        let (m_rel, m_rem) = if self.mass[tip] - payload_mass >= self.min_tip_mass {
+            (payload_mass, self.mass[tip] - payload_mass)
+        } else {
+            // 触底：只能扔到保底为止；动量账用**实际**离开的质量 m_rel，而不是请求量
+            let m_rem = self.min_tip_mass.min(self.mass[tip]);
+            ((self.mass[tip] - m_rem).max(0.0), m_rem)
+        };
+        if m_rel <= 0.0 {
+            return 0.0;
+        }
+        self.vel[tip] = self.vel[tip].sub(dv_error.scale(m_rel / m_rem));
         self.mass[tip] = m_rem;
+        m_rel
     }
 
     /// 计算系统质心位置、速度、总机械能与总角动量（用于守恒校验与慢环观测）。
