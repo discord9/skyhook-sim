@@ -193,6 +193,46 @@ error. With the same 5 m/s budget the two-dimensional sweep passes 9/9 at φ = 0
 there (0.040° passes, 0.045° fails), and the Jacobian is not the problem: `cond₁ = 1.2514` for both
 the 2×2 and the 3×3, with all three levers ≈ the 515 s time of flight.
 
+## Throughput: what this skyhook can actually move
+
+`--campaign` and `--campaign-duty` answer the operational question rather than a nominal one. The
+first assumption to discard is "one payload per rotation" — the pace is set by how fast the reboost
+can put the orbit back, not by the rotation period.
+
+| case | cadence | throughput |
+| --- | --- | --- |
+| one-way, 250 kg, 500 N, paced by reboost | 11 837 s per payload | 1.83 t/day |
+| one-way, 1 000 kg, 1.5 kN | 5 370 s | 16.1 t/day |
+| two-way 2:1, 100 kg, 500 N | **868.6 s** (the capture-phase floor) | **9.95 t/day** |
+| two-way 2:1, 250 kg, 500 N | 2 456 s | 8.80 t/day |
+
+The per-cycle cost of a one-way lift is `2*(m/M)*w*L` = 0.032 m/s per kg — the payload goes from
+`v_cm − wL` at tip-down to `v_cm + wL` at tip-up and the tether pays the difference. Grapple error
+contributes ≤ 2 % and does not even add systematically (`--grapple-dv 0/5/50` moves the 1 t cost from
+31.83 to 31.19 m/s), so it was never the bill.
+
+**A skyhook that only throws upward is always draining its orbit**, and no thruster size fixes an
+unbounded bill. Adding an inbound catch at the bottom collapses it: 250 kg costs 7.077 → 2.548 → 0.552
+m/s per cycle at inbound:outbound = 1:0 → 1:1 → 2:1, and the secular drift goes −10.05 → −2.18 →
+−0.09 km per cycle. Neutrality sits at **≈2.3:1**, not 1:1 (a pure angular-momentum estimate says
+1.18:1; the 2× gap is spin exchange plus the CM shift from carrying the payload at the tip for half a
+rotation, which is not isolated).
+
+At 2:1 the residual is the *inelastic catch* and nothing else: `0.5*m_red*Δv_rel²` = 3.5e8 J per
+payload = 1.11 km of semi-major axis = 0.61 m/s equivalent against 0.552 measured. Holding 1 t per
+rotation therefore costs about **160 N of the existing 500 N budget**.
+
+So the limiter is no longer propulsion, it is **the catch**: above 500 kg the exchange fails on a
+1 244 m/s overtake — 60 s of slack and 683 kN peak tension (3.0× nominal). The engineering levers are
+a longer-stroke damper or an inbound delivered at a compatible relative velocity, not a bigger engine.
+
+Also worth knowing: the reboost itself is *gain* limited, not thrust limited. `k_a = 0.01 N/m`
+commands 100 N at a 10 km error — a fifth of the 500 N cap — so recovery is first-order with
+`τ = M*v/(2*a*k_a)` = 4 139 s regardless of payload and cap. `--ka-schedule on` (0.01 inside 5 km,
+0.05 outside 20 km) plus `--ke-reserve 0.4` halves the 250 kg cadence; the reservation is what keeps
+the eccentricity term from being starved by the shared clamp, and it restores circularisation at
+1.5 kN (`e_end` 0.00067 vs 0.00113 baseline) though not at 500 N, where `ρ·cap` = 200 N is too small.
+
 ## Known limitations
 
 * Planar scenes only in the desktop/web views; the out-of-plane mode is CLI-only for now.
