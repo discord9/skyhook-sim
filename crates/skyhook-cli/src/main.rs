@@ -452,7 +452,9 @@ fn run_rendezvous_mode() {
         );
         // 机器可读行（scripts/check_rendezvous.py 解析这一行，避免解析上面这张表的列宽）
         println!(
-            "RDV_SWEEP offset_deg={:.1} a_m={:.3} evals={} phase_deg={:+.4} miss_m={:.3} along_m={:+.3} radial_m={:+.3} dv_ms={:.3} winch_mps={:.4} slack_s={:.2} captured={}",
+            // miss_m / dv_ms / guide_dv_ms 打 9 位小数：`--rendezvous-3d` 的 φ = 0 列要用
+            // 1e-6 的分辨率对照这一行（注入求解已升到 3×3，这两行必须仍然是同一组数字）。
+            "RDV_SWEEP offset_deg={:.1} a_m={:.3} evals={} phase_deg={:+.4} miss_m={:.9} along_m={:+.9} radial_m={:+.9} dv_ms={:.9} guide_dv_ms={:.9} winch_mps={:.4} slack_s={:.2} captured={}",
             offset,
             a,
             n,
@@ -461,6 +463,7 @@ fn run_rendezvous_mode() {
             o.miss_along,
             o.miss_radial,
             o.dv,
+            o.guide_dv,
             o.max_winch_rate,
             o.slack_s,
             if o.captured { 1 } else { 0 }
@@ -546,6 +549,311 @@ fn run_rendezvous_mode() {
     println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
 }
 
+// ============================================================================================
+// 实验七 (--rendezvous-3d)：RFC-0002 §3 Phase E —— 面外发射角 φ × 九点面内偏角，3×3 注入
+// --------------------------------------------------------------------------------------------
+// 27 次交会 = 9 个面内偏角 × φ ∈ {0°, 1°, 3°}。每个 (offset, φ) 打印捕获与否、脱靶、注入
+// Δv、接近速度、牛顿迭代次数；另有一张不限幅诊断表，用来分清"3×3 解不出来"与"预算不够"。
+// ============================================================================================
+fn run_rendezvous_3d_mode() {
+    let t_start = std::time::Instant::now();
+    let plan = rendezvous_plan();
+    println!("=== RFC-0002 §3 Phase E：3D 交会（面外发射角 φ × 九点面内偏角） ===");
+    println!(
+        "  交会点 t_c = {:.2}s (step {}), 高度 {:.2} km, 末端速度 {:.1} m/s；载荷起跳 {:.0}s 前, 起点 {:.2} km / {:.1} m/s",
+        plan.t_c,
+        plan.step_c,
+        (plan.tip_pos.norm() - R_EARTH) / 1000.0,
+        plan.tip_vel.norm(),
+        plan.launch_steps as f64 * RDV_DT,
+        (plan.launch.pos.norm() - R_EARTH) / 1000.0,
+        plan.launch.vel.norm()
+    );
+    println!(
+        "  φ 的转轴：轨道面内、过发射点、⟂ 初速（轴 = ĥ × v̂）⇒ 初速与轨道面的夹角**恰好** = φ，",
+    );
+    println!(
+        "    位置不变（发射点就在轴上），所以载荷从同一点以同一速率、朝面外偏 φ 起飞；φ = 0 时逐位等于旧状态。"
+    );
+    // 发射几何：说明"φ 一转就等于一次 ~|v|·sinφ 的面外速度误差"，这是本实验的主要结论，
+    // 所以直接打在头部，读者不必等表格。同时给出"最省的一种面内轴"（沿迹轴）的对照 ——
+    // 即使那样转，面外分量仍有 v_r·sinφ，依旧超预算。
+    let lv = plan.launch.vel;
+    let lp = plan.launch.pos;
+    let v_r = lp.dot(lv) / lp.norm();
+    let v_t = (lv.norm() * lv.norm() - v_r * v_r).max(0.0).sqrt();
+    println!(
+        "  发射几何：飞行路径角 γ = {:+.2}°，v_r = {:.1} m/s，面内横向 v_t = {:.1} m/s；φ 转的是横向分量，",
+        (v_r / lv.norm()).asin().to_degrees(),
+        v_r,
+        v_t
+    );
+    println!(
+        "    所以 φ = 1°/3° 一开，载荷自己就带着 |v|·sinφ = {:.1} / {:.1} m/s 的面外速度（若改绕沿迹轴，最省也有 v_r·sinφ = {:.1} / {:.1} m/s）",
+        lv.norm() * RDV_OOP_DEG[1].to_radians().sin(),
+        lv.norm() * RDV_OOP_DEG[2].to_radians().sin(),
+        v_r * RDV_OOP_DEG[1].to_radians().sin(),
+        v_r * RDV_OOP_DEG[2].to_radians().sin()
+    );
+    println!(
+        "  **状态知识是完美的**：瞄准点 = 同一条确定性轨迹干跑出来的末端实际位置，无导航噪声、无模型误差。",
+    );
+    println!(
+        "    因此下面的 0.000 m 只证明「求解器 + 状态知识」闭环自洽，**不是任务精度**，不能当在轨精度引用。",
+    );
+    println!(
+        "  捕获判据不变：miss + |Δv_close| × {:.0} s ≤ {:.0} m（3D 模长）；注入预算 {:.1} m/s（**不放宽**）；",
+        RDV_GRAPPLE_T, RDV_GRAPPLE_REACH, RDV_GUIDE_BUDGET
+    );
+    println!(
+        "  注入求解：局部框架 (radial, along-track, normal) 三未知量，前向差分 δ = {:e} m/s，牛顿上限 3 次、收敛 0.05 m（与 2D 2×2 同）",
+        RDV_FD_DELTA
+    );
+    println!(
+        "  每个 offset 的前馈幅度 A 仍由割线法在 φ = 0 上求解（同一 A 用于三个 φ，只让 φ 变化）"
+    );
+
+    println!(
+        "\n=== 27 次交会（每格一次干跑 + 一次注入求解） ==="
+    );
+    println!(
+        "{:>10} | {:>7} | {:>6} | {:>12} | {:>14} | {:>15} | {:>6} | {:>9}",
+        "offset(deg)", "φ(deg)", "捕获", "miss(m)", "注入|Δv|(m/s)", "接近速度(m/s)", "牛顿", "判定"
+    );
+    let mut rows: Vec<(f64, f64, bool, f64, f64, f64, usize, bool)> = Vec::new();
+    // (offset, φ, 不限幅所需 Δv, 不限幅实测残差, cond₁(3×3), cond₁(2×2), 三个灵敏度, 不限幅牛顿步数)
+    let mut diag: Vec<(f64, f64, f64, f64, f64, f64, [f64; 3], usize)> = Vec::new();
+    let mut sweep_all_ok = true;
+    for &offset in &RDV_SWEEP_DEG {
+        let (a, evals) = solve_plan(&plan, offset);
+        // 干跑：瞄准点是末端在 t_c 的**实际**位置。系绳动力学与 φ 无关（载荷在 t_c 前不与
+        // 系绳接触），所以三个 φ 共用同一个瞄准点。
+        let dry = run_rendezvous(&plan, true, None, offset, a, None, None);
+        for &phi in &RDV_OOP_DEG {
+            let o = run_rendezvous_oop(&plan, true, None, offset, a, Some(dry.tip_at_tc), None, phi);
+            // 不限幅诊断：同一个 3×3 牛顿，但 budget = ∞。用来区分
+            //   "3×3 解不出来"（残差大、迭代卡住）与 "解出来了但 Δv 超预算"（残差小、|Δv| 大）。
+            let mut shadow = tilt_launch(&plan.launch, phi);
+            let rep = solve_injection_3d(
+                &mut shadow,
+                dry.tip_at_tc,
+                plan.launch_steps,
+                RDV_DT,
+                f64::INFINITY,
+            );
+            let ok = o.captured && o.miss < 1.0 && o.guide_dv <= RDV_GUIDE_BUDGET + 1e-12;
+            sweep_all_ok &= ok;
+            rows.push((offset, phi, o.captured, o.miss, o.guide_dv, o.dv, o.newton_iters, ok));
+            diag.push((
+                offset,
+                phi,
+                rep.dv_norm,
+                rep.residual,
+                rep.cond3,
+                rep.cond2,
+                rep.lever,
+                rep.iters,
+            ));
+            println!(
+                "{:10.0} | {:7.0} | {:>6} | {:12.3} | {:14.3} | {:15.3} | {:6} | {:>9}",
+                offset,
+                phi,
+                if o.captured { "是" } else { "否" },
+                o.miss,
+                o.guide_dv,
+                o.dv,
+                o.newton_iters,
+                if ok { "通过" } else { "失败" }
+            );
+            // 机器可读（scripts/check_rendezvous_3d.py 解析这一行，不依赖列宽）
+            println!(
+                "RDV3D offset_deg={:.1} phi_deg={:.1} a_m={:.6} evals={} captured={} miss_m={:.9} dv_close_ms={:.9} guide_dv_ms={:.9} newton={} miss_normal_m={:.9} req_dv_ms={:.6} req_miss_m={:.6} req_newton={} cond3={:.6} cond2={:.6} lever_r={:.6} lever_t={:.6} lever_n={:.6} dv_rad={:.9} dv_along={:.9} dv_normal={:.9} v_launch_ms={:.6}",
+                offset, phi, a, evals, if o.captured { 1 } else { 0 },
+                o.miss, o.dv, o.guide_dv, o.newton_iters, o.miss_normal,
+                rep.dv_norm, rep.residual, rep.iters, rep.cond3, rep.cond2,
+                rep.lever[0], rep.lever[1], rep.lever[2],
+                rep.dv_axes[0], rep.dv_axes[1], rep.dv_axes[2],
+                plan.launch.vel.norm()
+            );
+        }
+    }
+    println!(
+        "  27 行结论（捕获 + miss < 1 m + 注入 ≤ {:.1} m/s + 接近 ≤ 5 m/s）—— {}",
+        RDV_GUIDE_BUDGET,
+        if sweep_all_ok { "全部通过" } else { "存在失败行" }
+    );
+
+    // ---- φ 列统计：Δv 怎么随 φ 长，迭代次数是否与 2D 一致（报告，不作判据）----
+    println!("\n=== 每列统计（报告，不作判据） ===");
+    println!(
+        "{:>7} | {:>9} | {:>11} | {:>11} | {:>11} | {:>13} | {:>15} | {:>13}",
+        "φ(deg)", "捕获数", "Δv最小", "Δv中位", "Δv最大", "需Δv(不限幅)", "不限幅miss最大", "牛顿(受限/不限幅)"
+    );
+    for (k, &phi) in RDV_OOP_DEG.iter().enumerate() {
+        let mut dvs: Vec<f64> = Vec::new();
+        let mut caps = 0usize;
+        let mut req_max = 0.0f64;
+        let mut req_miss_max = 0.0f64;
+        let mut iters: Vec<usize> = Vec::new();
+        let mut req_iters: Vec<usize> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if (r.1 - phi).abs() > 1e-9 {
+                continue;
+            }
+            if r.2 {
+                caps += 1;
+            }
+            dvs.push(r.4);
+            iters.push(r.6);
+            req_iters.push(diag[i].7);
+            req_max = req_max.max(diag[i].2);
+            req_miss_max = req_miss_max.max(diag[i].3);
+        }
+        dvs.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let n = dvs.len();
+        iters.sort_unstable();
+        iters.dedup();
+        req_iters.sort_unstable();
+        req_iters.dedup();
+        println!(
+            "{:7.0} | {:9} | {:11.6} | {:11.6} | {:11.6} | {:13.3} | {:15.2e} | {:>13}",
+            phi,
+            format!("{}/{}", caps, n),
+            dvs[0],
+            dvs[n / 2],
+            dvs[n - 1],
+            req_max,
+            req_miss_max,
+            format!(
+                "{} / {}",
+                iters.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","),
+                req_iters.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+            )
+        );
+        let _ = k;
+    }
+
+    // ---- 3×3 的几何：灵敏度与条件数（为什么 φ 一变大 Δv 就跟着变大）----
+    println!("\n=== 3×3 雅可比（φ = 0 的那次求解；单位 s = ∂r_i/∂v_i）===");
+    println!(
+        "{:>10} | {:>9} | {:>9} | {:>9} | {:>9} | {:>9}",
+        "offset(deg)", "径向", "沿迹", "法向", "cond₁(3×3)", "cond₁(2×2)"
+    );
+    for (i, d) in diag.iter().enumerate() {
+        if (rows[i].1).abs() > 1e-9 {
+            continue;
+        }
+        println!(
+            "{:10.0} | {:9.3} | {:9.3} | {:9.3} | {:9.3} | {:9.3}",
+            rows[i].0, d.6[0], d.6[1], d.6[2], d.4, d.5
+        );
+    }
+    println!(
+        "  说明：法向灵敏度 ≈ 沿迹 ≈ 径向（都是一阶 t_go 量级），所以 3×3 与 2×2 的条件数同级 ——\n  3D 求解**不**比 2D 病态；真正的困难是 φ 把**初速**本身转了出去，需要 ~|v|·sinφ 的法向 Δv 去抵消。"
+    );
+
+    // ---- Δv 随 φ 的增长（报告，不作判据）----
+    println!("\n=== 注入 Δv 随 φ 的增长（报告，不作判据）===");
+    for (k, &phi) in RDV_OOP_DEG.iter().enumerate() {
+        let mut g: Vec<f64> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| (r.1 - phi).abs() < 1e-9)
+            .map(|(i, _)| diag[i].2) // 不限幅的"需要的 Δv"
+            .collect();
+        g.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let mean = g.iter().sum::<f64>() / g.len() as f64;
+        let ratio = if k == 0 { 1.0 } else { mean / (phi.to_radians().sin() * plan.launch.vel.norm()) };
+        println!(
+            "  φ = {:.0}°：需 Δv（不限幅）min {:.3} / 中位 {:.3} / max {:.3} m/s，均值 {:.3} m/s；\
+             |v_launch|·sin φ = {:.3} m/s，比值 {:.3}",
+            phi,
+            g[0],
+            g[g.len() / 2],
+            g[g.len() - 1],
+            mean,
+            phi.to_radians().sin() * plan.launch.vel.norm(),
+            ratio
+        );
+    }
+    println!(
+        "  判读：φ = 0 的 Δv 是 1e-2 m/s 量级（只补系绳末端的弹性瞬态）；φ = 1°/3° 的 Δv 是\n  |v_launch|·sinφ = {:.1}/{:.1} m/s 量级 —— 那是**发射段**的方位误差，不是交会注入能吸收的。",
+        plan.launch.vel.norm() * RDV_OOP_DEG[1].to_radians().sin(),
+        plan.launch.vel.norm() * RDV_OOP_DEG[2].to_radians().sin()
+    );
+    println!(
+        "  换算：{:.1} m/s 的注入预算对应的面外发射角上限是 {:.4}°（{:.2} mrad）",
+        RDV_GUIDE_BUDGET,
+        (RDV_GUIDE_BUDGET / plan.launch.vel.norm()).asin().to_degrees(),
+        (RDV_GUIDE_BUDGET / plan.launch.vel.norm()) * 1000.0
+    );
+
+    // 头条偏角（20°）的 A 与瞄准点：δ 表与 φ 上限表都用同一套（只改 φ）
+    let (a0, _) = solve_plan(&plan, RDV_PHASE_ERR_DEG);
+    let dry0 = run_rendezvous(&plan, true, None, RDV_PHASE_ERR_DEG, a0, None, None);
+
+    // ---- δ 灵敏度：有限差分步长不是"调"出来的（报告，不作判据）----
+    println!("\n=== 有限差分步长 δ 的灵敏度（offset = {:.0}°, 不限幅；证明结论与 δ 无关） ===", RDV_PHASE_ERR_DEG);
+    println!(
+        "{:>7} | {:>7} | {:>14} | {:>14} | {:>6} | {:>9}",
+        "φ(deg)", "δ(m/s)", "需Δv(m/s)", "实测miss(m)", "牛顿", "cond₁(3×3)"
+    );
+    for &phi in &[0.0f64, RDV_OOP_DEG[2]] {
+        for &d in &[1.0f64, 1.0e-2, 1.0e-3, 1.0e-4] {
+            let mut sh = tilt_launch(&plan.launch, phi);
+            let r = solve_injection_3d_delta(
+                &mut sh,
+                dry0.tip_at_tc,
+                plan.launch_steps,
+                RDV_DT,
+                f64::INFINITY,
+                d,
+            );
+            println!(
+                "{:7.0} | {:7.0e} | {:14.9} | {:14.3e} | {:6} | {:9.6}",
+                phi, d, r.dv_norm, r.residual, r.iters, r.cond3
+            );
+        }
+    }
+    println!(
+        "  判读：δ 从 1 降到 1e-4，需 Δv 的变化 < 1e-4 m/s（δ = 1 时前向差分的截断误差开始露头），\n  所以 δ = 1e-3 只是「让差分足够准」，没有把任何一行从失败变成通过 —— 失败行的判据是预算，不是 δ。"
+    );
+    // ---- 面外角的上限在哪：φ 从 0 扫到 0.10°（offset = 20°，报告，不作判据）----
+    println!(
+        "\n=== 面外发射角的上限实证（offset = {:.0}°, φ = 0 → 0.10°；报告，不作判据） ===",
+        RDV_PHASE_ERR_DEG
+    );
+    println!(
+        "{:>8} | {:>11} | {:>11} | {:>12} | {:>12} | {:>6}",
+        "φ(deg)", "|v|·sinφ", "注入|Δv|", "miss(m)", "接近(m/s)", "捕获"
+    );
+    for &phi in &[0.0f64, 0.01, 0.02, 0.03, 0.04, 0.045, 0.05, 0.06, 0.08, 0.10] {
+        let o = run_rendezvous_oop(
+            &plan,
+            true,
+            None,
+            RDV_PHASE_ERR_DEG,
+            a0,
+            Some(dry0.tip_at_tc),
+            None,
+            phi,
+        );
+        println!(
+            "{:8.3} | {:11.4} | {:11.4} | {:12.3} | {:12.3} | {:>6}",
+            phi,
+            plan.launch.vel.norm() * phi.to_radians().sin(),
+            o.guide_dv,
+            o.miss,
+            o.dv,
+            if o.captured { "是" } else { "否" }
+        );
+    }
+    println!(
+        "  判读：捕获与 5 m/s 预算一起在 φ ≈ 0.04°~0.05° 处断掉，与 |v|·sinφ / 5 m/s 的解析边界一致；\n  曲线是连续过渡（没有数值悬崖），所以失败行是预算不足，不是求解器崩了。"
+    );
+    println!("  总耗时 {:.2}s", t_start.elapsed().as_secs_f64());
+}
+
 /// 取 `--flag <value>` 形式的浮点参数（缺省时用 `default`）
 fn oop_arg(flag: &str, default: f64) -> f64 {
     let args: Vec<String> = std::env::args().collect();
@@ -607,7 +915,11 @@ fn max_z_rel_hub(sim: &Skyhook) -> f64 {
 //   * 挠曲残差 flex_i = z_i - [z_hub + (s_i/L)(z_tip - z_hub)]：回复力来自张力（弦波
 //     sqrt(T/λ)），频率远高于 ω。flex ≡ 0 对任意刚体倾角成立，所以它才是真正的面外弹性
 //     模态；任何原始 β 信号都被 ω 分量主导。
-// 遥测两列都写（beta_deg 留档，flex_rms_m 是判据用的量），所有周期测量都做在 flex 上。
+// 遥测两列都写（beta_deg 留档，flex_rms_m 是**幅值**判据用的量），但**周期测量做在有符号的
+// `flex_mid` 上**：`flex_rms` 非负，`|sin|` 会把频率翻倍（同一个 5.60 mHz 的模态，`|·|` 之后
+// FFT 峰在 11.23 mHz）—— 早期版本用峰-峰估 `flex_rms`，报出的 88.98 s 是整流伪影，真周期
+// ≈ 171 s（有符号过零）与连续体估计 c/2L = 5.3 mHz（c = sqrt(T/λ) ≈ 1065 m/s, L = 100 km）
+// 一致。`flex_rms` 仍写进遥测、仍用于幅值与包络判据（那才是它的用途）。
 // 对照组 scaling：同一个 off 场景把 ω 加倍（构造器会为新 ω 重建平衡态），用来量标度指数。
 // ============================================================================================
 
@@ -628,6 +940,9 @@ struct OopRun {
     beta_peak_first: f64,
     beta_peak_second: f64,
     flex_period: Option<f64>,
+    /// 旧的整流估计（flex_rms 的峰-峰周期）：只留档对照，**不再作为 T_flex 报告**。
+    /// 整流信号 `|sin|` 的峰-峰周期是真实周期的一半，见 mode 头部注释。
+    flex_period_abs: Option<f64>,
     beta_period: Option<f64>,
     max_thrust: f64,
     hub_mean_kn: f64,
@@ -758,6 +1073,8 @@ fn run_out_of_plane(
     let mut ts: Vec<f64> = Vec::new();
     let mut betas: Vec<f64> = Vec::new();
     let mut flexes: Vec<f64> = Vec::new();
+    // 有符号的中间节点挠曲残差：**周期测量就用它**（flexes 是非负的 RMS，只能量幅值）
+    let mut flex_mids: Vec<f64> = Vec::new();
 
     let mut flex_peak_first = 0.0f64;
     let mut flex_peak_second = 0.0f64;
@@ -824,6 +1141,7 @@ fn run_out_of_plane(
             ts.push(t);
             betas.push(beta_deg);
             flexes.push(st.flex_rms);
+            flex_mids.push(st.flex_mid);
             flex_max = flex_max.max(st.flex_rms);
             max_z = max_z.max(max_z_rel_hub(&sim));
             max_thrust = max_thrust.max(ctrl.f_cmd.abs());
@@ -855,7 +1173,9 @@ fn run_out_of_plane(
         flex_peak_second,
         beta_peak_first,
         beta_peak_second,
-        flex_period: peak_period(&ts, &flexes),
+        // 周期 = 有符号 flex_mid 的过零周期（平均半周期 × 2）；旧的整流峰-峰估计另存
+        flex_period: zero_crossing_period(&ts, &flex_mids),
+        flex_period_abs: peak_period(&ts, &flexes),
         beta_period: zero_crossing_period(&ts, &betas),
         max_thrust,
         hub_mean_kn: hub_sum / hub_n.max(1) as f64 / 1000.0,
@@ -875,7 +1195,7 @@ fn run_out_of_plane(
 
     let fmt_p = |p: Option<f64>| p.map_or("-".to_string(), |v| format!("{:.1}", v));
     println!(
-        ">>> 完成: {:8} flex 峰 1/2 段 = {:.3} / {:.3} m (全程 max {:.1} m), β 峰 1/2 段 = {:.6} / {:.6} deg, T_flex = {} s, T_β = {} s, max|Fn| = {:.1} N, 质心漂移 |Δr| = {:.2e} m, |Δv| = {:.2e} m/s",
+        ">>> 完成: {:8} flex 峰 1/2 段 = {:.3} / {:.3} m (全程 max {:.1} m), β 峰 1/2 段 = {:.6} / {:.6} deg, T_flex = {} s (有符号 flex_mid 过零; 旧的整流 flex_rms 峰-峰 = {} s), T_β = {} s, max|Fn| = {:.1} N, 质心漂移 |Δr| = {:.2e} m, |Δv| = {:.2e} m/s",
         tag,
         run.flex_peak_first,
         run.flex_peak_second,
@@ -883,6 +1203,7 @@ fn run_out_of_plane(
         run.beta_peak_first,
         run.beta_peak_second,
         fmt_p(run.flex_period),
+        fmt_p(run.flex_period_abs),
         fmt_p(run.beta_period),
         run.max_thrust,
         run.cm_drift_r,
@@ -929,8 +1250,12 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
 
     // 先跑 off：拿到实测面外频率，再喂给 on（自标定 w_add = 0.5 ω_n）
     let off = run_out_of_plane("off", omega, vz, Some("telemetry_oop.csv"), false, 0.0);
+    // 注意：这里的 ω_n 刻意仍取自**旧的整流估计**（flex_rms 峰-峰），不跟 T_flex 的
+    // 测量定义一起改。`on` 是 RFC-0002 §3 Phase B 记录在案的**反例**（β 74–88°、主站张力
+    // 0.5–45 MN、松弛 0.8–22 ks），它的调参不能因为一次测量定义的修正而悄悄变掉；
+    // 想用修正后的 171 s 重新自标定，把下面两行换成 `.flex_period` 即可（会改变反例数字）。
     let omega_n = off
-        .flex_period
+        .flex_period_abs
         .map(|p| std::f64::consts::TAU / p)
         .unwrap_or(0.0);
     let w_add = 0.5 * omega_n;
@@ -938,8 +1263,9 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
     // on 变体（反例）：只有 --oop-control 才跑
     let on = if run_control {
         println!(
-            "    off 段实测: ω_n = 2π/T_flex = {:.6} rad/s (T_flex = {} s) -> on 段 w_add = {:.6} rad/s",
+            "    off 段实测（**旧的整流估计**，只为让反例与 RFC 记录一致）: ω_n = 2π/T = {:.6} rad/s (T = {} s；同一信号的有符号过零周期 = {} s) -> on 段 w_add = {:.6} rad/s",
             omega_n,
+            off.flex_period_abs.map_or("-".to_string(), |v| format!("{:.1}", v)),
             off.flex_period.map_or("-".to_string(), |v| format!("{:.1}", v)),
             w_add
         );
@@ -968,7 +1294,7 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
     // ---- 汇总表 ----
     println!("\n=== 面外模态汇总 ===");
     println!(
-        "{:>10} | {:>10} | {:>9} | {:>12} | {:>12} | {:>12} | {:>12} | {:>7} | {:>9} | {:>9} | {:>10} | {:>13} | {:>17} | {:>8}",
+        "{:>10} | {:>10} | {:>9} | {:>12} | {:>12} | {:>12} | {:>12} | {:>7} | {:>9} | {:>14} | {:>9} | {:>10} | {:>13} | {:>17} | {:>8}",
         "variant",
         "ω(rad/s)",
         "plane_tilt",
@@ -978,6 +1304,7 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
         "flex峰2(m)",
         "比值",
         "T_flex(s)",
+        "T(|flex_rms|)(s)",
         "T_β(s)",
         "max|Fn|(N)",
         "T_hub均值(kN)",
@@ -996,7 +1323,7 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
             f64::NAN
         };
         println!(
-            "{:>10} | {:>10.5} | {:>9.2e} | {:>12.6} | {:>12.6} | {:>12.4} | {:>12.4} | {:>7.3} | {:>9} | {:>9} | {:>10.1} | {:>13.2} | {:>17} | {:>8.2}",
+            "{:>10} | {:>10.5} | {:>9.2e} | {:>12.6} | {:>12.6} | {:>12.4} | {:>12.4} | {:>7.3} | {:>9} | {:>14} | {:>9} | {:>10.1} | {:>13.2} | {:>17} | {:>8.2}",
             tag,
             w,
             r.plane_tilt_max_deg,
@@ -1006,6 +1333,7 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
             r.flex_peak_second,
             ratio,
             r.flex_period.map_or("-".to_string(), |v| format!("{:.1}", v)),
+            r.flex_period_abs.map_or("-".to_string(), |v| format!("{:.1}", v)),
             r.beta_period.map_or("-".to_string(), |v| format!("{:.1}", v)),
             r.max_thrust,
             r.hub_mean_kn,
@@ -1026,11 +1354,29 @@ fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
     println!("2π/ω (面内自转周期)          = {:.2} s", t_inplane);
     for (tag, r) in [("T_flex(off)", &off), ("T_flex(2ω)", &scaling)] {
         println!(
-            "{}                     = {} s",
+            "{}                     = {} s   (有符号 flex_mid 过零；旧的 |flex_rms| 峰-峰 = {} s)",
             tag,
-            r.flex_period.map_or("-".to_string(), |v| format!("{:.2}", v))
+            r.flex_period.map_or("-".to_string(), |v| format!("{:.2}", v)),
+            r.flex_period_abs.map_or("-".to_string(), |v| format!("{:.2}", v))
         );
     }
+    // 整流伪影的定量：同一个信号的两种估计之比应 ≈ 2
+    let rect_ratio = match (off.flex_period_abs, off.flex_period) {
+        (Some(pa), Some(ps)) if ps > 0.0 => pa / ps,
+        _ => f64::NAN,
+    };
+    println!(
+        "整流伪影检验: T(|flex_rms|)/T(flex_mid) = {:.4}（`|sin|` 把周期减半 ⇒ 期望 ≈ 0.5）",
+        rect_ratio
+    );
+    let exp_rect = match (off.flex_period_abs, scaling.flex_period_abs) {
+        (Some(p1), Some(p2)) if p1 > 0.0 && p2 > 0.0 => -(p2 / p1).log2(),
+        _ => f64::NAN,
+    };
+    println!(
+        "同一标度律用旧的整流估计: -log2(T_2ω/T_ω) = {:+.4}（两种估计给出同一个指数）",
+        exp_rect
+    );
     if let Some(r) = on.as_ref() {
         println!(
             "T_flex(on, 反例)               = {} s（已离开线性区，数值无意义）",
@@ -3011,6 +3357,13 @@ fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
 }
 
 fn main() {
+    // 第七个实验模式：3D 交会（RFC-0002 §3 Phase E）。注意 `--rendezvous-3d` 与
+    // `--rendezvous` 是**两个不同的字面开关**，`any(|a| a == ...)` 按整串比较，互不干扰；
+    // 但 3D 那一支必须排在前面，否则 `--rendezvous` 会先命中。
+    if std::env::args().any(|a| a == "--rendezvous-3d") {
+        run_rendezvous_3d_mode();
+        return;
+    }
     // 第三个实验模式：交会（与短程/长程模式的输出完全独立）
     if std::env::args().any(|a| a == "--rendezvous") {
         run_rendezvous_mode();

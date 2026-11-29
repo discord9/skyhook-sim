@@ -56,9 +56,11 @@ const FFT_N: usize = 4096;
 /// eframe Storage 里存面板开关掩码的键
 const SHOW_KEY: &str = "skyhook.panels";
 const FFT_EVERY: usize = 100;
-/// 已知的两个频率（Phase B 实测）：自转 2π/ω 与面外挠曲模态
+/// 已知的两个频率：自转 2π/ω = 2.39 mHz（419 s）与裸系绳的面外挠曲模态。
+/// 后者用**有符号** flex_mid 测得的 5.6 mHz（178 s）——Phase B 公布的 88.98 s 是 flex_rms 的
+/// |·| 把频率翻倍造成的假象（5.60 mHz 的 |sin| 过同一个 FFT 会落在 11.23 mHz）。
 const F_ROT_MHZ: f64 = 2.39;
-const F_FLEX_MHZ: f64 = 11.2;
+const F_FLEX_MHZ: f64 = 5.6;
 /// 宏观视口的默认视角（度）。**这两个数不能随手加大**：
 /// 轨道半径/地球半径 = 6891/6371 = 0.9245，正交投影下轨道椭圆的竖直半轴 = R_orbit·scale·cos(pitch)，
 /// 要让它整圈落在球外（不"插进地球"）就必须
@@ -151,68 +153,80 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
-/// 中点挠曲的环形缓冲 + 频谱。采样在物理步里做（1 Hz），FFT 只在缓冲前进过之后重算。
+/// 两路**有符号**弦残差的环形缓冲 + 频谱（面内 / 面外），采样在物理步里做（1 Hz）。
+/// 有符号很关键：`|sin|` 的谱峰会跑到两倍频去（Phase B 的 flex_rms 88.98 s 就是这么来的）。
 struct Spectrum {
-    buf: Vec<f32>,
+    buf_in: Vec<f32>,
+    buf_out: Vec<f32>,
     pos: usize,
     filled: usize,
     dirty: bool,
-    /// 归一化幅度谱，0..=N/2（峰值 = 1.0）
-    mag: Vec<f32>,
+    /// 归一化幅度谱 0..=N/2（各自峰值 = 1.0）
+    mag_in: Vec<f32>,
+    mag_out: Vec<f32>,
     /// 原始峰值幅度（米）
-    amp_m: f64,
-    /// 前两个峰：(mHz, 周期 s)
-    peaks: [(f64, f64); 2],
-    /// 信号自身的历史最大 |flex|（米）：用来判断面外到底受没受激
-    max_abs: f64,
+    amp_in: f64,
+    amp_out: f64,
+    /// 每路前两个峰：(mHz, 周期 s)
+    peaks_in: [(f64, f64); 2],
+    peaks_out: [(f64, f64); 2],
+    /// 每路信号自身的历史最大 |值|（米）：判断通道到底有没有被激励
+    max_in: f64,
+    max_out: f64,
 }
 
 impl Spectrum {
     fn new() -> Self {
         Self {
-            buf: vec![0.0; FFT_N],
+            buf_in: vec![0.0; FFT_N],
+            buf_out: vec![0.0; FFT_N],
             pos: 0,
             filled: 0,
             dirty: false,
-            mag: vec![0.0; FFT_N / 2 + 1],
-            amp_m: 0.0,
-            peaks: [(0.0, 0.0); 2],
-            max_abs: 0.0,
+            mag_in: vec![0.0; FFT_N / 2 + 1],
+            mag_out: vec![0.0; FFT_N / 2 + 1],
+            amp_in: 0.0,
+            amp_out: 0.0,
+            peaks_in: [(0.0, 0.0); 2],
+            peaks_out: [(0.0, 0.0); 2],
+            max_in: 0.0,
+            max_out: 0.0,
         }
     }
 
-    fn push(&mut self, v: f32) {
-        self.buf[self.pos] = v;
+    fn push(&mut self, in_v: f32, out_v: f32) {
+        self.buf_in[self.pos] = in_v;
+        self.buf_out[self.pos] = out_v;
         self.pos = (self.pos + 1) % FFT_N;
         self.filled = (self.filled + 1).min(FFT_N);
         self.dirty = true;
-        self.max_abs = self.max_abs.max(v.abs() as f64);
+        self.max_in = self.max_in.max(in_v.abs() as f64);
+        self.max_out = self.max_out.max(out_v.abs() as f64);
     }
 
-    fn recompute(&mut self) {
+    /// Hann 窗 + radix-2 FFT；返回 (幅度谱 0..N/2, 原始峰值, 前两个峰)
+    fn one_channel(buf: &[f32], pos: usize, filled: usize) -> (Vec<f32>, f64, [(f64, f64); 2]) {
         let n = FFT_N;
         let mut re = vec![0.0f64; n];
         let mut im = vec![0.0f64; n];
-        let filled = self.filled.max(2);
-        let start = (self.pos + n - filled) % n;
+        let filled = filled.max(2);
+        let start = (pos + n - filled) % n;
         for i in 0..filled {
-            let v = self.buf[(start + i) % n] as f64;
-            // Hann 窗
+            let v = buf[(start + i) % n] as f64;
             let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (filled - 1) as f64).cos();
             re[i] = v * w;
         }
         fft_radix2(&mut re, &mut im);
         let raw: Vec<f64> = (0..=n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt()).collect();
         let peak = raw.iter().cloned().fold(0.0f64, f64::max).max(1e-15);
+        let mut mag: Vec<f32> = vec![0.0; n / 2 + 1];
         for (k, m) in raw.iter().enumerate() {
-            self.mag[k] = (*m / peak) as f32;
+            mag[k] = (*m / peak) as f32;
         }
-        // Hann 窗下纯正弦的峰幅 ≈ A·N/4
-        self.amp_m = 4.0 * peak / n as f64;
         // 前两个峰：忽略 DC（bin 0..2），只取局部极大，且两个峰至少隔 3 个 bin
-        let mut cand: Vec<(f64, usize)> = (2..self.mag.len() - 1)
-            .filter(|&k| self.mag[k] >= self.mag[k - 1] && self.mag[k] >= self.mag[k + 1])
-            .map(|k| (self.mag[k] as f64, k))
+        let mut cand: Vec<(f64, usize)> = (2..mag.len() - 1)
+            .filter(|&k| mag[k] >= mag[k - 1] && mag[k] >= mag[k + 1])
+            .map(|k| (mag[k] as f64, k))
             .collect();
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let bin_hz = 1.0 / (FFT_N as f64); // 1 s 采样
@@ -225,10 +239,23 @@ impl Spectrum {
                 }
             }
         }
-        for (slot, k) in self.peaks.iter_mut().zip(chosen.iter()) {
+        let mut peaks = [(0.0, 0.0); 2];
+        for (slot, k) in peaks.iter_mut().zip(chosen.iter()) {
             let f_hz = *k as f64 * bin_hz;
             *slot = (f_hz * 1e3, if f_hz > 0.0 { 1.0 / f_hz } else { 0.0 });
         }
+        (mag, 4.0 * peak / n as f64, peaks)
+    }
+
+    fn recompute(&mut self) {
+        let (mi, ai, pi) = Self::one_channel(&self.buf_in, self.pos, self.filled);
+        let (mo, ao, po) = Self::one_channel(&self.buf_out, self.pos, self.filled);
+        self.mag_in = mi;
+        self.mag_out = mo;
+        self.amp_in = ai;
+        self.amp_out = ao;
+        self.peaks_in = pi;
+        self.peaks_out = po;
         self.dirty = false;
     }
 }
@@ -354,18 +381,18 @@ impl Sim {
             return;
         }
         let e = chord.scale(1.0 / len);
+        // 轨道面内的单位法向：ẑ × ê
+        let n_hat = Vec3::new(0.0, 0.0, 1.0).cross(e);
+        let nn = n_hat.norm();
+        let i = n / 2;
+        let r = self.sk.rel_pos[i].sub(hub);
+        let f = (r.dot(e) / len).clamp(0.0, 1.0);
         let z0 = hub.z;
         let zt = tip.z;
-        // 与 CLI 遥测的 flex_rms 列逐位同构：逐节点去弦后取 RMS（非负 ⇒ 它的基频就是模态的
-        // 一倍频，这正是 Phase B 报 88.98 s、审阅用 telemetry_oop.csv 复算 11.23 mHz 的那个量）
-        let mut sum2 = 0.0;
-        for i in 0..n {
-            let s_i = self.sk.rel_pos[i].sub(hub).dot(e);
-            let f = (s_i / len).clamp(0.0, 1.0);
-            let flex = self.sk.rel_pos[i].z - (z0 + f * (zt - z0));
-            sum2 += flex * flex;
-        }
-        self.spec.push((sum2 / n as f64).sqrt() as f32);
+        // 两路**有符号**残差（取模/RMS 会把 |sin| 的谱峰推到两倍频——Phase B 的 88.98 s 就是这个假象）
+        let out = self.sk.rel_pos[i].z - (z0 + f * (zt - z0));
+        let in_plane = if nn > 1e-12 { r.dot(n_hat.scale(1.0 / nn)) } else { 0.0 };
+        self.spec.push(in_plane as f32, out as f32);
 
     }
 
@@ -1439,7 +1466,7 @@ impl App {
         }
         let x0 = rect.left() + 8.0;
         let x1 = rect.right() - 8.0;
-        let y0 = rect.top() + 52.0; // 说明行 + 峰值行 + 两行参考标签之下才画曲线
+        let y0 = rect.top() + 56.0; // 说明行 + 两行峰值 + 两行参考标签之下才画曲线
         let y1 = rect.bottom() - 12.0;
         let f_to_x = |f_mhz: f64| x0 + (x1 - x0) * (f_mhz / 50.0) as f32; // 0..50 mHz
         p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)],
@@ -1449,8 +1476,9 @@ impl App {
             p.line_segment([egui::pos2(x, y1 - 3.0), egui::pos2(x, y1)],
                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
         }
-        {
-            let mag = &self.sim.spec.mag;
+        let col_in = egui::Color32::from_rgb(120, 200, 255); // 面内
+        let col_out = egui::Color32::from_rgb(180, 140, 255); // 面外
+        for (mag, col) in [(&self.sim.spec.mag_in, col_in), (&self.sim.spec.mag_out, col_out)] {
             let n = mag.len().max(2);
             let pts: Vec<egui::Pos2> = (0..n)
                 .map(|k| {
@@ -1458,11 +1486,11 @@ impl App {
                     egui::pos2(f_to_x(f_mhz), y1 - (y1 - y0) * mag[k].min(1.0))
                 })
                 .collect();
-            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(180, 140, 255))));
+            p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, col)));
         }
-        // 已知频率的竖直虚线 + 标签（标签错开一行）
+        // 已知频率的竖直虚线 + 标签（每条线一个自己的行，两条靠得近也不会互相压住）
         let marks = [(F_ROT_MHZ, format!("自转 {F_ROT_MHZ:.2} mHz (419 s)")),
-                     (F_FLEX_MHZ, format!("Phase B 裸系绳 89 s（{F_FLEX_MHZ:.2} mHz）"))];
+                     (F_FLEX_MHZ, format!("Phase B 裸系绳 178 s（{F_FLEX_MHZ:.2} mHz）"))];
         for (idx, (f_mhz, label)) in marks.iter().enumerate() {
             let x = f_to_x(*f_mhz);
             let mut y = y0;
@@ -1471,45 +1499,52 @@ impl App {
                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 110, 140)));
                 y += 8.0;
             }
-            // 每条参考线一个自己的行：两条频率靠得很近也不会互相压住
             chip(egui::pos2(x + 3.0, rect.top() + 32.0 + 12.0 * idx as f32), label.clone(),
                  egui::Color32::from_rgb(150, 150, 175));
         }
-        let excited = self.sim.spec.max_abs > 1e-6;
-        let (f1, t1) = self.sim.spec.peaks[0];
-        let (f2, t2) = self.sim.spec.peaks[1];
-        // 实测的位移量直接写出来，不猜方向
-        let why = if self.sim.bare {
-            "本场景 = 裸系绳，与 Phase B 同构".to_string()
-        } else {
-            format!("本场景：末端 2 t + 控制 → 峰移至 {f1:.2} mHz（{:+.1}% vs 裸系绳）", (f1 / F_FLEX_MHZ - 1.0) * 100.0)
-        };
+        // 两路各自的前两个峰
+        let (fi1, ti1) = self.sim.spec.peaks_in[0];
+        let (fi2, ti2) = self.sim.spec.peaks_in[1];
+        let (fo1, to1) = self.sim.spec.peaks_out[0];
+        let (fo2, to2) = self.sim.spec.peaks_out[1];
+        let excited = self.sim.spec.max_out > 1e-6;
         let narrow = rect.width() < 560.0;
-        let peak_txt = if narrow {
-            format!("峰1 {f1:.2} mHz ({t1:.0} s)  峰2 {f2:.2} mHz ({t2:.0} s)")
+        let txt_in = if narrow {
+            format!("面内 峰1 {fi1:.2}({ti1:.0}s) 峰2 {fi2:.2}({ti2:.0}s) mHz")
         } else {
-            format!(
-                "峰1 f = {f1:.2} mHz (T = {t1:.1} s)   峰2 f = {f2:.2} mHz (T = {t2:.1} s)   峰幅 ≈ {:.2} m   · {why}",
-                self.sim.spec.amp_m
-            )
+            format!("面内  峰1 f = {fi1:.2} mHz (T = {ti1:.1} s)   峰2 f = {fi2:.2} mHz (T = {ti2:.1} s)   峰幅 ≈ {:.2} m",
+                    self.sim.spec.amp_in)
         };
-        let w = p.layout_no_wrap(peak_txt.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
-        // 峰值读数独占第二行（右对齐），不再和说明行/参考标签抢同一条线
-        chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 15.0), peak_txt,
-             egui::Color32::from_rgb(200, 180, 255));
+        let txt_out = if !excited {
+            "面外  恒为零（面外未受激）".to_string()
+        } else if narrow {
+            format!("面外 峰1 {fo1:.2}({to1:.0}s) 峰2 {fo2:.2}({to2:.0}s) mHz")
+        } else {
+            format!("面外  峰1 f = {fo1:.2} mHz (T = {to1:.1} s)   峰2 f = {fo2:.2} mHz (T = {to2:.1} s)   峰幅 ≈ {:.2} m",
+                    self.sim.spec.amp_out)
+        };
+        for (row, txt, col) in [(1usize, txt_in, col_in), (2, txt_out, col_out)] {
+            let w = p.layout_no_wrap(txt.clone(), egui::FontId::monospace(10.0), col).size().x;
+            chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 3.0 + 11.0 * row as f32), txt, col);
+        }
+        // 说明行 + 图例（左下角、同一行）
         let cap = if narrow {
-            format!("频谱 flex_rms · 0..50 mHz{}", if excited { "" } else { " · 面外未受激" })
+            "频谱 · 有符号弦残差 · 0..50 mHz".to_string()
         } else {
-            format!(
-                "频谱 · 中点挠曲 flex_rms（弦去趋势面外残差，与 CLI 遥测同列）· 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样{}",
-                1e3 / FFT_N as f64,
-                if excited { "" } else { " · 面外未受激" }
-            )
+            format!("频谱 · 中点有符号弦残差（面内 / 面外）· 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样",
+                    1e3 / FFT_N as f64)
         };
+        let cw = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), dim).size().x;
         chip(egui::pos2(x0, rect.top() + 3.0), cap, dim);
+        p.circle_filled(egui::pos2(x0 + cw + 14.0, rect.top() + 9.0), 3.0, col_in);
+        p.text(egui::pos2(x0 + cw + 20.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面内",
+               egui::FontId::monospace(10.0), col_in);
+        p.circle_filled(egui::pos2(x0 + cw + 62.0, rect.top() + 9.0), 3.0, col_out);
+        p.text(egui::pos2(x0 + cw + 68.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面外",
+               egui::FontId::monospace(10.0), col_out);
         p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 12.0), egui::Align2::LEFT_TOP,
-               if narrow { "1 s 采样 · 4096 点" } else {
-                   "采样在物理步里做（每 100 步 = 1 s 仿真时间，与倍速无关）· FFT 只在缓冲前进后重算"
+               if narrow { "1 s 采样 · 4096 点 · 轴向 13 s 见 T_hub" } else {
+                   "采样在物理步里做（每 100 步 = 1 s 仿真时间，与倍速无关）· 轴向呼吸模态（~13 s / 77 mHz）是纵向的，两条横向通道里都没有——看 T_hub 那条曲线的振荡"
                },
                egui::FontId::monospace(9.0), dim);
     }
@@ -1703,13 +1738,15 @@ fn main() -> eframe::Result<()> {
             app.sim.spec.recompute();
         }
         println!(
-            "频谱: 峰1 f = {:.2} mHz (T = {:.1} s)  峰2 f = {:.2} mHz (T = {:.1} s)  峰幅 ≈ {:.2} m，{} 个样本",
-            app.sim.spec.peaks[0].0,
-            app.sim.spec.peaks[0].1,
-            app.sim.spec.peaks[1].0,
-            app.sim.spec.peaks[1].1,
-            app.sim.spec.amp_m,
-            app.sim.spec.filled
+            "频谱(面内): 峰1 f = {:.2} mHz (T = {:.1} s)  峰2 {:.2} mHz  幅 ≈ {:.2} m | 频谱(面外): 峰1 f = {:.2} mHz (T = {:.1} s)  峰2 {:.2} mHz  幅 ≈ {:.2} m",
+            app.sim.spec.peaks_in[0].0,
+            app.sim.spec.peaks_in[0].1,
+            app.sim.spec.peaks_in[1].0,
+            app.sim.spec.amp_in,
+            app.sim.spec.peaks_out[0].0,
+            app.sim.spec.peaks_out[0].1,
+            app.sim.spec.peaks_out[1].0,
+            app.sim.spec.amp_out,
         );
         if (oop || bare) && app.sim.max_abs_z == 0.0 {
             eprintln!("FAIL: --oop 场景的 max|z| = 0 —— 面外自由度没有接进来");

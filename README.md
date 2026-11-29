@@ -135,10 +135,12 @@ The core is `Vec3`: planar scenes keep `z` bitwise zero and are unchanged, but t
 dimension is genuinely coupled. `--out-of-plane` kicks the tip 1 m/s along the orbit normal
 (zero net momentum, CM drift measured at 0) and reports two distinct things:
 
-* the **flex** mode (the residual after subtracting the chord) at **88.98 s**, versus the
+* the **flex** mode (the residual after subtracting the chord) at **177.93 s**, versus the
   tether's rotation period 418.88 s — non-degenerate, so it is a real elastic mode, not a
-  projection of the spin;
-* doubling ω gives 44.41 s, i.e. period exponent **−log2(T₂ω/T_ω) = −1.0026**. A taut tether's
+  projection of the spin. (An earlier version reported 88.98 s: that was the *rectified*
+  `flex_rms` signal, whose |sin| halves the period. A 5.60 mHz |sin| peaks at 11.23 mHz, exactly
+  the number that was quoted; the period must be measured on the signed residual.)
+* doubling ω gives 88.78 s, i.e. period exponent **−log2(T₂ω/T_ω) = −1.0030**. A taut tether's
   restoring force is its tension (`T ∝ ω²`), so 1.0 is the tension-restored answer; 0 would be
   gravity-driven "fake 3D" and −2 centrifugal. The equilibrium hub tension going 223.7 → 898.8 kN
   under the same doubling confirms `T ∝ ω²`.
@@ -155,6 +157,41 @@ rotates with the tether at ω and the tilt has no restoring stiffness at ω/n �
 component pumps it; the flex mode is non-degenerate but the same couple has opposite
 generalized-force signs on the two modes. Real damping needs two independent actuators or an
 inertial one. Reproduce with `--oop-control` (opt-in; the default run is clean).
+
+## Electrodynamics (RFC-0002 Phase C, C2)
+
+`--lorentz` puts the tether in a dipole field (`m̂ = ẑ`, fixed in the inertial frame) and carries a
+current. The acceptance is an energy identity, not a force printout: `E(t) − E(0) = ∫Σ F_L·v dt −
+∫P_damp dt`, closed to 3.5e-7 over 300 s and 2.1e-5 over 25 ks. Two corrections came out of it: the
+model's segment force has a viscous term (`c = 200 N·s/m`), so "springs are conservative" was wrong;
+and the analytic anchor must be the tether *midpoint* radius (the mass CM is +1.3 %, which would
+fail a 1 % test).
+
+`--lorentz-lib` asks whether **current modulation** can damp in-plane libration, as the EDT
+literature does. Answer: no, in this configuration, for three independent reasons.
+1. The law keys on `sign(θ̇·τ_N)`; measured `θ̇ > 0` and `τ_N > 0` always, 0 switchings in 60
+   attitude turns, so the current sits at `(1−k)·I₀`.
+2. My "constant current averages to zero work" control was wrong: the net work is **+5.28e7 J**
+   (8 % of the path). The Lorentz load is uniform per unit *length* but the mass is not (the CM is
+   20 km from the hub), giving a constant-sign torque `I·B·(1/2 − a/L)·L² = 7.14e4 N·m` that spins
+   the tether up by 0.33 % in 57 ks.
+3. The load cycle is dominated by *launch*, not by the 2 t mass step: carrying a payload from
+   tip-down to tip-up takes ~3.9e10 J out of the tether's 2.2e12 J per cycle, so the CM altitude
+   falls 520 → −684 km in 10 cycles.
+
+The scripted regression test now asserts that refutation, so if current modulation ever starts
+working, the suite says so.
+
+## 3D rendezvous (Phase E): the solver is sound, the budget is not
+
+The 3×3 injection solve closes to 1e-5 m at φ = 1° when the budget is lifted, so the solver is not
+what fails. The budget is: the payload's launch velocity is ~6.87 km/s from 100 km away, so tilting
+the launch out of plane by φ puts `|v|·sinφ` of normal velocity into the injection. Measured
+`required Δv / (|v|sinφ) = 1.0003 / 1.0009`, i.e. it *is* the launch's normal component, not aiming
+error. With the same 5 m/s budget the two-dimensional sweep passes 9/9 at φ = 0 (miss ≤ 8.7e-6 m,
+Δv 0.005–0.047 m/s) and the out-of-plane limit is **φ ≤ 0.0417°**. The measured cliff sits exactly
+there (0.040° passes, 0.045° fails), and the Jacobian is not the problem: `cond₁ = 1.2514` for both
+the 2×2 and the 3×3, with all three levers ≈ the 515 s time of flight.
 
 ## Known limitations
 

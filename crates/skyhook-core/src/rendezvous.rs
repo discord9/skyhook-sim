@@ -48,6 +48,21 @@ pub const RDV_RESTORE_MARGIN: f64 = 300.0;
 pub const RDV_GRAPPLE_REACH: f64 = 120.0;
 pub const RDV_GRAPPLE_T: f64 = 20.0;
 
+// ============================================================================================
+// RFC-0002 §3 Phase E：面外发射角 φ + 3D（3×3）注入牛顿
+// ============================================================================================
+/// 面外发射角 φ 的扫描点 (deg)。φ = 0 那一列必须与旧的纯平面交会逐位同解。
+pub const RDV_OOP_DEG: [f64; 3] = [0.0, 1.0, 3.0];
+/// 3×3 注入雅可比的有限差分步长 (m/s)：三次额外的弹道传播各扰 δ。
+///
+/// δ 是按**精度**选的，不是按"让用例通过"选的：
+/// * 前向差分截断误差 ∝ δ：两体弧的二阶项量级 `t_c²δ/r ≈ 3.8e-2 m per (m/s)²`，
+///   折成相对误差 `3.8e-5·δ`（δ = 1 m/s 时 3.8e-5，会把 Δv 只稳定到 1e-4 m/s）；
+/// * 舍入误差 ∝ `eps·|r|/δ ≈ 7e-16·6.9e6/δ = 5e-9/δ`（δ = 1e-3 时 5e-6 m，可忽略）。
+/// δ = 1e-3 m/s 时两项都 < 1e-7 相对 —— 灵敏度矩阵的分辨率不再限制 Δv 的分辨率。
+/// `--rendezvous-3d` 会打印 δ ∈ {1, 1e-2, 1e-3, 1e-4} 的灵敏度表，证明结论与 δ 无关。
+pub const RDV_FD_DELTA: f64 = 1.0e-3;
+
 /// 末端单脉冲修正的预算 (m/s)。**注意**：这个预算在"旋转天钩 + 亚轨道载荷"的几何下
 /// 无法改变交会精度——实测 t_c−30 s 时两者相距 22.8 km、相对速度 802 m/s，要靠载荷
 /// 自己在末段补，需要 ~800 m/s 量级。真正的修正在注入（提前 ~515 s），5 m/s 就能换来
@@ -108,6 +123,51 @@ impl Payload {
     }
     fn advance(&mut self, dt: f64) {
         Self::kdk(&mut self.pos, &mut self.vel, dt);
+    }
+}
+
+/// 面外发射角 φ：把载荷的**发射状态**绕"轨道面内、过发射点、垂直于初速"的轴转 φ。
+///
+/// 轴取 `â = ĥ × v̂`（ĥ = 发射点处轨道面法向、v̂ = 初速方向），它满足三条：
+/// 在轨道面内、过发射点、与初速正交。于是旋转后的初速是
+///
+/// ```text
+/// v' = |v| (cos φ · v̂ − sin φ · ĥ)      |v'| = |v|
+/// ```
+///
+/// 即初速与轨道面的夹角**恰好**是 φ —— 这就是"面外发射角"的定义（不是把整条解刚性转
+/// 出去，那样对刚体只是换了坐标系，见 RFC-0002 §3 Phase B 的同一处订正）。位置不变：
+/// 旋转轴过发射点，发射点的位置矢量落在轴上，绕自身轴旋转是恒等（代码里仍显式写成
+/// "绕发射点旋转"，不靠注释）。
+///
+/// `φ = 0` 时**直接返回原状态**，一次浮点运算都不做 ⇒ 与 Phase A~D 的行为逐位相同。
+pub fn tilt_launch(launch: &Payload, phi_deg: f64) -> Payload {
+    let nominal = Payload { pos: launch.pos, vel: launch.vel };
+    if phi_deg == 0.0 {
+        return nominal;
+    }
+    let phi = phi_deg * PI / 180.0;
+    let sn = launch.vel.norm();
+    let h = launch.pos.cross(launch.vel);
+    let hn = h.norm();
+    if !(sn > 1e-12) || !(hn > 1e-12) {
+        // 退化（零速或径向弹道）：没有面外方向可言，原样返回
+        return nominal;
+    }
+    let v_hat = launch.vel.scale(1.0 / sn);
+    let n_hat = h.scale(1.0 / hn);
+    let axis = n_hat.cross(v_hat); // 面内、⊥ v、单位长
+    let (c, s) = (phi.cos(), phi.sin());
+    // Rodrigues（axis 是单位矢量）
+    let rot = |u: Vec3| {
+        u.scale(c)
+            .add(axis.cross(u).scale(s))
+            .add(axis.scale(axis.dot(u) * (1.0 - c)))
+    };
+    let pivot = launch.pos;
+    Payload {
+        pos: pivot.add(rot(launch.pos.sub(pivot))), // 轴上点的位置不变
+        vel: rot(launch.vel),                       // 速度作为自由矢量旋转
     }
 }
 
@@ -265,6 +325,10 @@ pub struct RendezvousOutcome {
     pub slack_s: f64,
     /// 注入瞄准用掉的 Δv (m/s)
     pub guide_dv: f64,
+    /// 注入牛顿实际施加的步数（Phase E：3×3 迭代次数，旧 2×2 是 0..=3 的同一个循环）
+    pub newton_iters: usize,
+    /// 脱靶矢量在末端轨道面法向 ĥ 上的投影 (m)。平面场景里恒为 0。
+    pub miss_normal: f64,
     /// 捕获余量 (m)：reach - (miss + dv*T_close)，>= 0 即判定捕获
     pub margin: f64,
     /// t_c 时刻端点的实际位置/速度（干跑用它当注入瞄准点）
@@ -276,6 +340,8 @@ pub struct RendezvousOutcome {
 /// `offset_deg` = 初始旋转相位落后量（正数，内部按 -offset 绕质心刚性旋转），
 /// `plan_a` = 前馈三角形计划的收绳幅度 A (m)，`csv = Some(path)` 时才写遥测——
 /// 求解器的试探点传 None：静默（不打印过程）且不落盘。
+///
+/// φ = 0 的薄封装（所有既有调用点都走这里，行为与 Phase A~D 逐位相同）。
 pub fn run_rendezvous(
     plan: &RendezvousPlan,
     phase_control: bool,
@@ -284,6 +350,24 @@ pub fn run_rendezvous(
     plan_a: f64,
     aim: Option<Vec3>,
     nav: Option<NavError>,
+) -> RendezvousOutcome {
+    run_rendezvous_oop(plan, phase_control, csv, offset_deg, plan_a, aim, nav, 0.0)
+}
+
+/// 同上，外加面外发射角 `oop_deg` = φ (deg)：载荷的起跳状态先过 [`tilt_launch`]。
+///
+/// 只有载荷自己的初速被转出轨道面；系绳（以及它给出的瞄准点）仍在 z = 0 平面里，
+/// 所以 φ > 0 时 3×3 注入必须用**法向**的 Δv 把载荷拉回平面 —— 这正是 Phase E 要测的。
+#[allow(clippy::too_many_arguments)]
+pub fn run_rendezvous_oop(
+    plan: &RendezvousPlan,
+    phase_control: bool,
+    csv: Option<&str>,
+    offset_deg: f64,
+    plan_a: f64,
+    aim: Option<Vec3>,
+    nav: Option<NavError>,
+    oop_deg: f64,
 ) -> RendezvousOutcome {
     let verbose = csv.is_some();
     let cfg = SkyhookConfig::default();
@@ -368,67 +452,41 @@ pub fn run_rendezvous(
         miss_radial: f64::NAN,
         slack_s: 0.0,
         guide_dv: 0.0,
+        newton_iters: 0,
+        miss_normal: f64::NAN,
         margin: f64::NAN,
         tip_at_tc: Vec3::default(),
         vel_at_tc: Vec3::default(),
     };
     let mut slack_steps = 0usize;
     let mut guide_dv = 0.0f64;
+    let mut newton_iters = 0usize;
 
     for step in 0..=plan.step_c {
         let t = step as f64 * dt;
 
         // 载荷在起跳时刻出现，之后每步推进一步（与预扫描同样的整数步数）
         if step == plan.step_c - plan.launch_steps {
-            let mut p = Payload { pos: plan.launch.pos, vel: plan.launch.vel };
+            // Phase E：起跳状态先按面外发射角 φ 转出轨道面（φ = 0 时原样返回）
+            let mut p = tilt_launch(&plan.launch, oop_deg);
             // 注入瞄准：aim 由一次"干跑"给出（同一条确定性轨迹在 t_c 的端点实际位置），
             // 于是这里只需解一个定解问题：改注入速度，让弹道在 t_c 落在 aim 上。
             // 末段相对速度已到 800 m/s 量级，只有注入时刻的修正有意义（见 HANDOVER）。
             if let Some(aim) = aim {
-                let t_go = plan.t_c - t;
-                let arrive = |v0: Vec3| -> Vec3 {
-                    let mut pp = p.pos;
-                    let mut pv = v0;
-                    for _ in 0..plan.launch_steps {
-                        Payload::kdk(&mut pp, &mut pv, dt);
-                    }
-                    pp
-                };
-                for _ in 0..3 {
-                    let got = arrive(p.vel);
-                    let err = aim.sub(got);
-                    if err.norm() < 0.05 {
-                        break;
-                    }
-                    // 注入求解仍是平面 2×2 雅可比（3D 解留给 RFC-0002 Phase E）
-                    let ex = arrive(p.vel.add(Vec3::xy(1.0, 0.0))).sub(got);
-                    let ey = arrive(p.vel.add(Vec3::xy(0.0, 1.0))).sub(got);
-                    let det = ex.x * ey.y - ex.y * ey.x;
-                    if det.abs() < 1e-9 {
-                        break;
-                    }
-                    let dx = (err.x * ey.y - err.y * ey.x) / det;
-                    let dy = (ex.x * err.y - ex.y * err.x) / det;
-                    let mut step = Vec3::xy(dx, dy);
-                    let room = RDV_GUIDE_BUDGET - guide_dv;
-                    if step.norm() > room {
-                        step = step.scale(room / step.norm().max(1e-12));
-                    }
-                    if step.norm() < 1e-6 {
-                        break;
-                    }
-                    p.vel = p.vel.add(step);
-                    guide_dv += step.norm();
-                }
+                let rep = solve_injection_3d(&mut p, aim, plan.launch_steps, dt, RDV_GUIDE_BUDGET);
+                guide_dv += rep.dv_norm;
+                newton_iters = rep.iters;
                 if verbose {
                     println!(
-                        ">>> 注入瞄准: t={:.1}s  目标点偏差 {:.1} m  注入修正 {:.3} m/s <<<",
+                        ">>> 注入瞄准: t={:.1}s  目标点偏差 {:.1} m  注入修正 {:.3} m/s（3×3 牛顿 {} 次，残差 {:.2e} m, cond₁(J) {:.3}）<<<",
                         t,
                         aim.sub(plan.tip_pos).norm(),
-                        guide_dv
+                        guide_dv,
+                        rep.iters,
+                        rep.residual,
+                        rep.cond3
                     );
                 }
-                let _ = t_go;
             }
             payload = Some(p);
         }
@@ -447,14 +505,24 @@ pub fn run_rendezvous(
                 let miss = r_err.norm();
                 let dv = v_tip.sub(p.vel).norm();
                 // 分解脱靶：沿迹向 u = v_tip/|v_tip| 与径向 perp(u)，两者平方和 = miss^2
+                // Phase E：再加一个面外分量（末端轨道面法向 ĥ），平面场景里 ĥ = ±ẑ 且
+                // r_err.z 位级为 0，所以 miss_normal 恒为 0（旧的 x/y 分解一个数都没变）。
                 let u = v_tip.scale(1.0 / v_tip.norm());
                 let perp = Vec3::xy(-u.y, u.x);
+                let h_tip = r_tip.cross(v_tip);
+                let h_tip_n = h_tip.norm();
+                let miss_normal = if h_tip_n > 1e-12 {
+                    r_err.dot(h_tip.scale(1.0 / h_tip_n))
+                } else {
+                    0.0
+                };
                 outcome.miss = miss;
                 outcome.tip_at_tc = r_tip;
                 outcome.vel_at_tc = v_tip;
                 outcome.dv = dv;
                 outcome.miss_along = r_err.dot(u);
                 outcome.miss_radial = r_err.dot(perp);
+                outcome.miss_normal = miss_normal;
                 if verbose {
                     println!(
                         ">>> t_c = {:.2}s: miss = {:.1} m, dv = {:.2} m/s <<<",
@@ -542,6 +610,7 @@ pub fn run_rendezvous(
     outcome.phase_err_end_deg = final_phase_err.to_degrees();
     outcome.slack_s = slack_steps as f64 * dt;
     outcome.guide_dv = guide_dv;
+    outcome.newton_iters = newton_iters;
     if verbose {
         println!(
             "  汇总[相位控制 {}]: L0 末值 {:.2} m (行程 {:+.2} m, 区间 {:.2}~{:.2} m), 绞盘峰值速率 {:.4} m/s, 相位误差末值 {:+.4} deg, 遥测: {}",
@@ -630,3 +699,220 @@ pub fn solve_plan(plan: &RendezvousPlan, offset_deg: f64) -> (f64, usize) {
     (best_a, evals)
 }
 
+// ============================================================================================
+// RFC-0002 §3 Phase E：3×3 注入牛顿
+// --------------------------------------------------------------------------------------------
+// 结构与旧的平面 2×2 完全一样（干跑给瞄准点 → 牛顿 → 预算限幅 → 同一个迭代上限 3 与同一个
+// 收敛判据 0.05 m），唯一的变化是：未知量从 {x, y} 变成局部框架的 {径向, 沿迹, 法向}，
+// 雅可比从 2×2 变成 3×3（前向差分，三次额外的弹道传播）。
+// ============================================================================================
+
+/// 3×3 注入牛顿的报表（供 `--rendezvous-3d` 打印，不参与控制）
+#[derive(Clone, Copy)]
+pub struct InjectionReport {
+    /// 累计注入 Δv 矢量 (m/s)
+    pub dv: Vec3,
+    /// Σ|step| (m/s)：与旧 `guide_dv` 同口径（预算按这个量限幅）
+    pub dv_norm: f64,
+    /// 实际施加的牛顿步数
+    pub iters: usize,
+    /// 最终速度下**实测**的 |aim − r(t_c)| (m)
+    pub residual: f64,
+    /// 最后一次 3×3 雅可比的 1-范数条件数
+    pub cond3: f64,
+    /// 同一矩阵的 (径向, 沿迹) 2×2 子块的条件数 —— 与旧 2×2 的对照
+    pub cond2: f64,
+    /// 对角灵敏度 ∂r_i/∂v_i (s)：径向 / 沿迹 / 法向
+    pub lever: [f64; 3],
+    /// 注入 Δv 在最终局部框架 (r̂, t̂, ĥ) 里的分量 (m/s)。平面场景里第三分量位级为 0，
+    /// 这就是"3×3 在 φ = 0 时退化成 2×2"的直接证据。
+    pub dv_axes: [f64; 3],
+}
+
+impl Default for InjectionReport {
+    fn default() -> Self {
+        Self {
+            dv: Vec3::default(),
+            dv_norm: 0.0,
+            iters: 0,
+            residual: f64::NAN,
+            cond3: f64::NAN,
+            cond2: f64::NAN,
+            lever: [f64::NAN; 3],
+            dv_axes: [0.0; 3],
+        }
+    }
+}
+
+/// 3×3 行列式（克拉默法则用）
+fn det3(m: &[[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// 解 3×3 线性方程组（克拉默法则）。奇异判据用旧的 `1e-9`（与 2×2 版的 `det.abs() < 1e-9`
+/// 同一个数；这里的灵敏度矩阵量级是 t_c ≈ 5e2 s，det ≈ 1e8，1e-9 等于"精确奇异"）。
+fn solve3(m: &[[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let d = det3(m);
+    if !(d.abs() > 1e-9) || !d.is_finite() {
+        return None;
+    }
+    let mut out = [0.0f64; 3];
+    for j in 0..3 {
+        let mut mj = *m;
+        for i in 0..3 {
+            mj[i][j] = b[i];
+        }
+        out[j] = det3(&mj) / d;
+    }
+    Some(out)
+}
+
+/// 1-范数条件数 `||J||₁·||J⁻¹||₁`（列和为范数；J⁻¹ 的列由三次克拉默解给出）
+fn cond1_3(m: &[[f64; 3]; 3]) -> f64 {
+    let mut norm = 0.0f64;
+    for j in 0..3 {
+        let mut s = 0.0;
+        for i in 0..3 {
+            s += m[i][j].abs();
+        }
+        norm = norm.max(s);
+    }
+    let mut inv_norm = 0.0f64;
+    for j in 0..3 {
+        let mut e = [0.0f64; 3];
+        e[j] = 1.0;
+        let Some(x) = solve3(m, e) else {
+            return f64::INFINITY;
+        };
+        let s: f64 = x.iter().map(|v| v.abs()).sum();
+        inv_norm = inv_norm.max(s);
+    }
+    norm * inv_norm
+}
+
+/// (径向, 沿迹) 2×2 子块的条件数：这就是旧 2×2 注入求解的同一道题（同一个物理灵敏度，
+/// 只是在局部框架里写），用来对照"升 3 维有没有把条件数弄坏"。
+fn cond1_2(m: &[[f64; 3]; 3]) -> f64 {
+    let a = [[m[0][0], m[0][1]], [m[1][0], m[1][1]]];
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    if !(det.abs() > 1e-9) || !det.is_finite() {
+        return f64::INFINITY;
+    }
+    let inv = [
+        [a[1][1] / det, -a[0][1] / det],
+        [-a[1][0] / det, a[0][0] / det],
+    ];
+    let norm = (a[0][0].abs() + a[1][0].abs())
+        .max(a[0][1].abs() + a[1][1].abs());
+    let inv_norm = (inv[0][0].abs() + inv[1][0].abs())
+        .max(inv[0][1].abs() + inv[1][1].abs());
+    norm * inv_norm
+}
+
+/// 3×3 注入牛顿：在局部框架 (r̂, t̂, ĥ) 里用前向差分建灵敏度矩阵
+/// `J[i][j] = ê_i·∂r(t_c)/∂v_j`（三次额外的弹道传播，各扰 δ = `RDV_FD_DELTA`），
+/// 解 `J·Δv = r_aim − r_payload(t_c)` 后**就地**累加到 `p.vel`。
+///
+/// * `budget` —— Δv 预算（`RDV_GUIDE_BUDGET`）；每一步按剩余预算等比限幅，与 2×2 版一致。
+///   传 `f64::INFINITY` 得到"不限幅"的诊断解：用来区分**解不出来**与**预算不够**，
+///   两者在交会结果上都是"没捕获"，但工程含义完全不同。
+/// * 迭代上限 3、收敛判据 0.05 m、步长退化判据 1e-6 m/s 全部沿用 2×2 版的数值。
+pub fn solve_injection_3d(
+    p: &mut Payload,
+    aim: Vec3,
+    steps: usize,
+    dt: f64,
+    budget: f64,
+) -> InjectionReport {
+    solve_injection_3d_delta(p, aim, steps, dt, budget, RDV_FD_DELTA)
+}
+
+/// 同上，但显式给差分步长 δ —— **只用于 `--rendezvous-3d` 的 δ 灵敏度表**
+/// （证明结论不是靠挑 δ 得来的）。生产路径一律走 [`solve_injection_3d`] 的 `RDV_FD_DELTA`。
+pub fn solve_injection_3d_delta(
+    p: &mut Payload,
+    aim: Vec3,
+    steps: usize,
+    dt: f64,
+    budget: f64,
+    delta: f64,
+) -> InjectionReport {
+    let mut rep = InjectionReport::default();
+    let arrive = |v0: Vec3| -> Vec3 {
+        let (mut pp, mut pv) = (p.pos, v0);
+        for _ in 0..steps {
+            Payload::kdk(&mut pp, &mut pv, dt);
+        }
+        pp
+    };
+    for _ in 0..3 {
+        let got = arrive(p.vel);
+        let err = aim.sub(got);
+        if err.norm() < 0.05 {
+            break;
+        }
+        // 局部框架：径向 r̂ / 沿迹 t̂ = ĥ × r̂ / 面外 ĥ（轨道面法向，由起跳状态定义）
+        let pn = p.pos.norm();
+        let hv = p.pos.cross(p.vel);
+        let hn = hv.norm();
+        if !(pn > 1e-12) || !(hn > 1e-12) {
+            break;
+        }
+        let r_hat = p.pos.scale(1.0 / pn);
+        let n_hat = hv.scale(1.0 / hn);
+        let t_hat = n_hat.cross(r_hat);
+        let axes = [r_hat, t_hat, n_hat];
+
+        // 敏感度矩阵：三列各来自一次额外弹道传播（同一条载荷、同一个整数步数）
+        let mut m = [[0.0f64; 3]; 3];
+        for j in 0..3 {
+            let col = arrive(p.vel.add(axes[j].scale(delta)))
+                .sub(got)
+                .scale(1.0 / delta);
+            for i in 0..3 {
+                m[i][j] = axes[i].dot(col);
+            }
+            rep.lever[j] = m[j][j];
+        }
+        let mut b = [0.0f64; 3];
+        for i in 0..3 {
+            b[i] = axes[i].dot(err);
+        }
+        let Some(c) = solve3(&m, b) else {
+            break; // 雅可比奇异：保留 best-so-far（与 2×2 版同样的处理）
+        };
+        rep.cond3 = cond1_3(&m);
+        rep.cond2 = cond1_2(&m);
+
+        let mut step = axes[0]
+            .scale(c[0])
+            .add(axes[1].scale(c[1]))
+            .add(axes[2].scale(c[2]));
+        let room = budget - rep.dv_norm;
+        if step.norm() > room {
+            step = step.scale(room / step.norm().max(1e-12));
+        }
+        if step.norm() < 1e-6 {
+            break; // 已到预算边界或浮点分辨率
+        }
+        p.vel = p.vel.add(step);
+        rep.dv = rep.dv.add(step);
+        rep.dv_norm += step.norm();
+        rep.iters += 1;
+    }
+    // 最终速度下实测残差（多一次传播，只用于报表；与 run_rendezvous 的 miss 同一条整数路径）
+    rep.residual = aim.sub(arrive(p.vel)).norm();
+    // 注入 Δv 在最终局部框架里的分量（只用于报表）
+    let hv = p.pos.cross(p.vel);
+    if hv.norm() > 1e-12 && p.pos.norm() > 1e-12 {
+        let r_hat = p.pos.scale(1.0 / p.pos.norm());
+        let n_hat = hv.scale(1.0 / hv.norm());
+        let t_hat = n_hat.cross(r_hat);
+        for (j, e) in [r_hat, t_hat, n_hat].iter().enumerate() {
+            rep.dv_axes[j] = e.dot(rep.dv);
+        }
+    }
+    rep
+}
