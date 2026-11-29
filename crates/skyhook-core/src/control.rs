@@ -36,7 +36,27 @@ pub struct HierarchicalController {
     // 这个增益必须足够软：k_a * 误差一旦顶到 ±F_max，推力就被削成方波，±k_e 的调制
     // 只能分到约 40% 权限，偏心率反而降不下去（实测 k_a=0.05 时 25000 s 后 e 还有
     // 0.0055、摆动 ±29 km；k_a=0.01 时 e=0.0011、摆动 ±10 km）
+    //
+    // 用增益**调度**（`brain_k_a_sched`）时，这个字段是**近带**（误差小）的软增益；
+    // 调度关闭时它就是那个常数增益（默认值 = 历史常量，逐位不变）。
     pub brain_k_a: f64,
+    /// 远带（误差大）的硬增益 (N per m)：让复原真的用得上限幅，而不是被软增益拖成
+    /// 一阶指数回落（k_a = 0.01 时 τ = M·v/(2a·k_a) ≈ 4139 s，加推完全无效）
+    pub brain_k_a_far: f64,
+    /// 近带边界 (m)：`|Δa| ≤ band` ⇒ 纯软增益；`|Δa| ≥ 4·band` ⇒ 纯硬增益；中间平滑过渡
+    pub brain_k_a_band: f64,
+    /// 增益调度开关。**默认 false**：不打开时 k_a 逐位等于历史常量，既有 CSV 一个比特都不变
+    pub brain_k_a_sched: bool,
+    /// 偏心率项的**优先级预留** `ρ ∈ [0, 1]`：限幅的 ρ 份专门留给 `−k_e·(e·r̂)`，
+    /// 剩下 `(1−ρ)` 份留给半长轴项。`ρ = 0` 逐位等于历史的"单一共享钳位"。
+    ///
+    /// 为什么需要它：两项共用一个 `clamp(±cap)`，谁大谁独占。`k_a` 一硬（0.05 起），
+    /// `k_a·Δa` 在 `|Δa| > cap/k_a = 10 km` 处就把整个限幅吃掉，`k_e` 拿到 0 权限 ⇒
+    /// 轨道不圆化（`--long` 的 e 终态从 0.0011 退化到 0.0035…0.0095）。
+    /// 而 `k_e` 的"吃得下"门槛是 `e > cap/k_e`（500 N 时 0.005、1.5 kN 时 0.015）——
+    /// **门槛随限幅变**，正是它和被调度过的 `k_a` 打架的根源。分开钳位以后，
+    /// `k_e` 永远有 `ρ·cap` 的权限，圆化能力不再取决于 `k_a` 或载荷。
+    pub brain_k_e_reserve: f64,
     // 偏心率增益 (N per 单位偏心率，即偏心率向量的径向分量)：近/远地点附近的强主导项，
     // 直接抵消残余偏心率，比 k_a 大 ~6 个数量级，因为 1 m 的 a 误差不该和 1 个偏心率的
     // 量级平起平坐；k_a 只负责长期均值微调
@@ -64,6 +84,10 @@ impl HierarchicalController {
             target_altitude,
             max_hub_thrust: 500.0, // 500 N 级大功率电推/电动力等效推力
             brain_k_a: 0.01,       // N per m of semi-major-axis error（够软，避免把 ±k_e 调制挤掉）
+            brain_k_a_far: 0.05,   // 远带硬增益（题目给的上手值；调度关闭时无效）
+            brain_k_a_band: 5.0e3, // 近带边界 5 km ⇒ 过渡带 [5, 20] km
+            brain_k_a_sched: false, // 默认关闭 = 与历史行为逐位相同
+            brain_k_e_reserve: 0.0, // 0 = 历史的单一共享钳位（逐位不变）；ρ>0 见 --ke-reserve
             brain_k_e: 1.0e5,      // N per unit eccentricity
         }
     }
@@ -133,13 +157,68 @@ impl HierarchicalController {
             .scale(1.0 / MU);
         let rhat = cm_pos.scale(1.0 / r);
         let target_a = R_EARTH + self.target_altitude;
+        let err_a = target_a - a;
+        let k_a = self.brain_k_a_at(err_a.abs());
         // 在远地点 e.rhat = -e（推力加大，抬高近地点）；近地点 e.rhat = +e（推力减小，压低远地点）
-        let f_t = (self.brain_k_a * (target_a - a) - self.brain_k_e * e_vec.dot(rhat))
-            .clamp(-self.max_hub_thrust, self.max_hub_thrust);
+        //
+        // 两项**各自钳位**（优先级分配），而不是共享一个钳位：
+        //   f_a = clamp(k_a·Δa, ±(1−ρ)·cap)      —— 半长轴项
+        //   f_e = clamp(−k_e·(e·r̂), ±ρ·cap)       —— 偏心率项
+        //   f_t = clamp(f_a + f_e, ±cap)
+        // ρ = 0 时 else 分支就是历史的单钳位表达式，一个浮点运算都不差。
+        let f_t = if self.brain_k_e_reserve > 0.0 {
+            let rho = self.brain_k_e_reserve.min(1.0);
+            let cap = self.max_hub_thrust;
+            let f_a = (k_a * err_a).clamp(-cap * (1.0 - rho), cap * (1.0 - rho));
+            let f_e = (-self.brain_k_e * e_vec.dot(rhat)).clamp(-cap * rho, cap * rho);
+            (f_a + f_e).clamp(-cap, cap)
+        } else {
+            (k_a * err_a - self.brain_k_e * e_vec.dot(rhat))
+                .clamp(-self.max_hub_thrust, self.max_hub_thrust)
+        };
         let vn = v2.sqrt();
         if vn > 1e-6 {
             sim.hub_thrust = cm_vel.scale(f_t / vn);
         }
+    }
+}
+
+impl HierarchicalController {
+    /// 半长轴增益调度：`k_a` 随误差 `|Δa|` 在近带软增益与远带硬增益之间平滑过渡。
+    ///
+    /// 为什么需要它（实测依据，见 `--campaign-duty`）：大脑层的推力是
+    /// `k_a·Δa − k_e·(e·r̂)`，常数 `k_a` 有内在矛盾：
+    /// * 太软（0.01）：10 km 误差只下 100 N = 500 N 限幅的 1/5，复原变成一阶指数回落，
+    ///   时间常数 `τ = M·v/(2a·k_a) ≈ 4139 s`，节奏由它定，加推**完全无效**
+    ///   （500 N → 1500 N，100/250 kg 的节奏一位不差）；
+    /// * 太硬（0.05 起）：`k_a·Δa` 在 10 km 处就吃满限幅，`−k_e·(e·r̂)` 拿不到权限，
+    ///   轨道不再圆化（历史实测 k_a=0.05 时 25 ks 后 e 还有 0.0055）。
+    /// 所以增益必须随误差**分段**：远带硬（用得上推力）、近带软（把限幅余量留给圆化）。
+    ///
+    /// 形状（一次定死，不按场景调）：`[band, 4·band]` 上做 **log2 空间的 smoothstep**
+    /// ```text
+    /// u = clamp(log2(|Δa|/band) / 2, 0, 1)      s = 3u² − 2u³
+    /// k = k_near + (k_far − k_near)·s
+    /// ```
+    /// * `|Δa| ≤ band`（默认 5 km）⇒ 纯 `k_near`（0.01，与历史常量相同）；
+    /// * `|Δa| ≥ 4·band`（默认 20 km）⇒ 纯 `k_far`（0.05）；
+    /// * 中间按 |Δa| 的**对数**插值且两端导数为零：增益没有台阶、也没有折角，
+    ///   不会给某个模态一个阶跃激励。用对数而不是线性，是因为"误差大到用不上推力"
+    ///   这件事本来就是乘性的（10 km 与 100 km 是同一个量级的差别）。
+    pub fn brain_k_a_at(&self, abs_da: f64) -> f64 {
+        if !self.brain_k_a_sched
+            || !(self.brain_k_a_band > 0.0)
+            || self.brain_k_a_far == self.brain_k_a
+        {
+            return self.brain_k_a; // 调度关闭 ⇒ 逐位等于历史常量
+        }
+        let u = if abs_da <= self.brain_k_a_band {
+            0.0
+        } else {
+            ((abs_da / self.brain_k_a_band).log2() / 2.0).min(1.0)
+        };
+        let s = u * u * (3.0 - 2.0 * u);
+        self.brain_k_a + (self.brain_k_a_far - self.brain_k_a) * s
     }
 }
 

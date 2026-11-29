@@ -44,6 +44,7 @@ fn run_experiment(
     let (cm0, _, _, _) = sim.diagnostics();
     let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg_len);
     ctrl.max_hub_thrust = hub_thrust_limit(); // --thrust（默认 500 N = 既有行为）
+    apply_brain_gains(&mut ctrl); // --ka-schedule / --ka-far / --ka-near / --ka-band
     ctrl.enable_spinal = enable_spinal;
     ctrl.enable_cerebellum = enable_cerebellum;
     ctrl.enable_brain = enable_brain;
@@ -945,16 +946,134 @@ fn skyhook_cfg() -> SkyhookConfig {
     cfg
 }
 
+/// `--ka-schedule <on|off>`：大脑层半长轴增益调度开关。**默认 off**。
+///
+/// 默认关闭不是偷懒：`check_regression.py` 的 8 个 CSV 必须逐位不变，而调度一开就会改
+/// `--long`/短跑（full 场景）的推力序列。所以调度是**显式实验**，不是新默认。
+fn ka_schedule_on() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == "--ka-schedule" {
+            return match args.get(i + 1).map(|s| s.as_str()) {
+                Some("on") | Some("1") | Some("true") => true,
+                Some("off") | Some("0") | Some("false") => false,
+                _ => {
+                    eprintln!("警告: --ka-schedule 需要 on/off，按 off（历史常量增益）处理");
+                    false
+                }
+            };
+        }
+    }
+    false
+}
+
+/// `--ka-far <N/m>`：调度远带（|Δa| ≥ 4·band）的硬增益。默认 0.05。
+fn ka_far() -> f64 {
+    let k = oop_arg("--ka-far", 0.05);
+    if !(k.is_finite() && k >= 0.0) {
+        eprintln!("警告: --ka-far {k} 不是非负数，按默认 0.05 处理");
+        return 0.05;
+    }
+    k
+}
+
+/// `--ka-near <N/m>`：近带（|Δa| ≤ band）的软增益，也是调度关闭时的常量增益。默认 0.01。
+fn ka_near() -> f64 {
+    let k = oop_arg("--ka-near", 0.01);
+    if !(k.is_finite() && k >= 0.0) {
+        eprintln!("警告: --ka-near {k} 不是非负数，按默认 0.01 处理");
+        return 0.01;
+    }
+    k
+}
+
+/// `--ka-band <km>`：近带边界，过渡带 = [band, 4·band]。默认 5 km ⇒ 5..20 km。
+fn ka_band_km() -> f64 {
+    let b = oop_arg("--ka-band", 5.0);
+    if !(b.is_finite() && b > 0.0) {
+        eprintln!("警告: --ka-band {b} 不是正数，按默认 5 km 处理");
+        return 5.0;
+    }
+    b
+}
+
+/// `--ke-reserve` 的**默认** ρ：优先给偏心率项预留的限幅份额。
+///
+/// 这个值由 sweep 定（ρ ∈ {0.2, 0.3, 0.4} × k_far × thrust，见报告）：太小圆化回不来
+/// （`--long` 的 e 终态），太大半长轴项分到的 `(1−ρ)` 变少、复原变慢。实测这条曲线在
+/// 0.2..0.4 上是**单调**的（ρ 越大，e 终态越好、门限余量越大，而 250 kg 节奏一位不变），
+/// 所以取扫描上界的 0.4 作为默认值 —— 再往上 `(1−ρ)` 会开始吃掉粗带的复原速度。
+const KE_RESERVE_DEFAULT: f64 = 0.4;
+
+/// 显式给了 `--ke-reserve` 吗？（给了就永远生效，包括调度关闭时）
+fn ke_reserve_arg() -> Option<f64> {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == "--ke-reserve" {
+            match args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => return Some(v),
+                _ => {
+                    eprintln!("警告: --ke-reserve 需要 [0, 1] 里的数，按 0（共享钳位）处理");
+                    return Some(0.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 实际生效的 ρ。
+///
+/// 默认（没给 `--ke-reserve`）只在**调度打开**时才启用：调度关着的时候 `k_a` 是那个软常量，
+/// "偏心率项被饿死"这件事根本不存在，强行预留只会白白改掉既有结果。所以默认路径
+/// （调度 off、ρ 默认）与历史逐位相同，而 `--ka-schedule on` 自动带上推荐的 ρ。
+fn effective_ke_reserve() -> f64 {
+    match ke_reserve_arg() {
+        Some(v) => v,                                   // 显式给值：永远生效
+        None if ka_schedule_on() => KE_RESERVE_DEFAULT, // 调度打开：带上推荐值
+        None => 0.0,                                    // 默认：历史的共享钳位
+    }
+}
+
+/// 把增益调度的四个参数装进控制器（三个构造点都调用它）。
+///
+/// 调度关闭时只是把 `brain_k_a` 赋成 `--ka-near`（默认 0.01 = 构造函数的默认值），
+/// 数值上没有变化 ⇒ 既有场景逐位不变。
+fn apply_brain_gains(ctrl: &mut HierarchicalController) {
+    ctrl.brain_k_a = ka_near();
+    ctrl.brain_k_a_far = ka_far();
+    ctrl.brain_k_a_band = ka_band_km() * 1000.0;
+    ctrl.brain_k_a_sched = ka_schedule_on();
+    ctrl.brain_k_e_reserve = effective_ke_reserve();
+}
+
 /// 每个模式都会打印的一行运行参数（`--thrust` 的值就在这里露出；`--drag` 也给上，
 /// 免得"以为打开了其实没有"）。单独一行、不含 `|`，不干扰任何表格解析。
 fn print_run_params(mode: &str) {
+    let ka = if ka_schedule_on() {
+        format!(
+            "{:.3} → {:.3}（调度 on，过渡带 {:.0}..{:.0} km，k_e 预留 ρ = {:.2}）",
+            ka_near(),
+            ka_far(),
+            ka_band_km(),
+            4.0 * ka_band_km(),
+            effective_ke_reserve()
+        )
+    } else {
+        format!(
+            "{:.3}（调度 off = 历史常量增益；k_e 预留 ρ = {:.2}；--ka-schedule on 可开）",
+            ka_near(),
+            effective_ke_reserve()
+        )
+    };
     println!(
-        "运行参数: 模式={} | --thrust = {:.0} N（大脑层主站推力上限{}） | --drag = {}（大气阻力{}）",
+        "运行参数: 模式={} | --thrust = {:.0} N（大脑层主站推力上限{}） | --drag = {}（大气阻力{}） | 大脑层 k_a = {}",
         mode,
         hub_thrust_limit(),
         if has_arg("--thrust") { "" } else { "，默认" },
         if drag_enabled() { "on" } else { "off" },
-        if drag_enabled() { " 已启用" } else { "默认关闭" }
+        if drag_enabled() { " 已启用" } else { "默认关闭" },
+        ka
     );
 }
 
@@ -3681,6 +3800,7 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     ctrl.enable_brain = true;
     // 主站推力受 max_hub_thrust 限幅：`--thrust <N>`（默认 500 N = 既有行为）
     ctrl.max_hub_thrust = hub_thrust_limit();
+    apply_brain_gains(&mut ctrl);
     ctrl.t_nom = sim.t_nominal;
     ctrl.l0_ref = sim.rest_len[0];
 
@@ -4183,6 +4303,7 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
     ctrl.enable_cerebellum = true;
     ctrl.enable_brain = true;
     ctrl.max_hub_thrust = hub_thrust_limit();
+    apply_brain_gains(&mut ctrl); // --ka-schedule / --ka-far / --ka-near / --ka-band
     ctrl.t_nom = sim.t_nominal;
     ctrl.l0_ref = sim.rest_len[0];
 
@@ -4524,24 +4645,53 @@ fn run_campaign_duty_mode() {
     if mismatch {
         // 一阶指数回落的时间常数（从大脑层律直接推，不猜）：
         //   Δȧ = (2a/v)·f_t/M，f_t ≈ k_a·Δa  ⇒  τ = M·v/(2·a·k_a)
-        let k_a = HierarchicalController::new(0.0, 1.0).brain_k_a;
+        let k_near = ka_near();
+        let k_far = ka_far();
+        let band_km = ka_band_km();
         let r_cm = R_EARTH + cfg.altitude + m_cm_off;
         let v_cm = (MU / r_cm).sqrt();
-        let tau = m_sys * v_cm / (2.0 * r_cm * k_a);
-        println!(
-            "FINDING  实测节奏与推进剂预算差得超过 30%：**错的项是推力，不是预算**。\
-             大脑层的律 f_t = k_a·(a_target − a) − k_e·(e·r̂)，k_a = {:.3} N/m ⇒ a 误差 10 km 时它\
-             只下 100 N —— 限幅 {:.0} N 的 1/{:.0}，所以「满推 1200 s」这个前提根本不成立。\
-             复原是一阶指数回落，时间常数 τ = M·v/(2·a·k_a) = {:.0} s（与载荷质量、与限幅都无关），\
-             从 Δa 回到 {:.1} km 要 τ·ln(Δa/带宽)：Δa = 15 km 时 {:.0} s，Δa = 230 km 时 {:.0} s。",
-            k_a,
-            cap,
-            cap / (k_a * 1.0e4),
-            tau,
-            recover,
-            tau * (15.0 / recover).ln(),
-            tau * (230.0 / recover).ln()
-        );
+        let tau = |k: f64| m_sys * v_cm / (2.0 * r_cm * k);
+        if ka_schedule_on() {
+            println!(
+                "FINDING  实测节奏比推进剂预算慢，但慢的**不再是同一个常数**了。分解（两级带）：\
+                  粗带 |Δa| ≥ {:.0} km 用 k_a = {:.2}（10 km 误差下指令 {:.0} N ≥ 限幅 {:.0} N ⇒ 满推，\
+                 这一段的用时就是预算）；细带 |Δa| ≤ {:.0} km 回到 k_a = {:.3}，时间常数 \
+                 τ_near = M·v/(2a·k_a) = {:.0} s，把误差从 {:.0} km 收到 {:.1} km 还要 \
+                 τ_near·ln({:.0}/{:.1}) ≈ {:.0} s —— 实测比预算多出来的就是这一段。\
+                 想再往下压只剩两条路（都不是「增益」问题）：把细带边界压到复原带宽附近，\
+                 或者接受更粗的复原带宽（--recover-km）。",
+                band_km,
+                k_far,
+                k_far * 1.0e4,
+                cap,
+                band_km,
+                k_near,
+                tau(k_near),
+                band_km,
+                recover,
+                band_km,
+                recover,
+                tau(k_near) * (band_km / recover).ln()
+            );
+            println!(
+                "         注意代价：粗带里 k_a·|Δa| 一旦吃满限幅，−k_e·(e·r̂) 就拿不到权限。\
+                 用 `--long`（一次 2 t 捕获、|Δa| 长时间 > {:.0} km）看得很清楚：\
+                 e 终态从 0.0011 退化到 0.0035（k_far 0.05）…0.0095（0.2），见 --long 那一列。",
+                band_km
+            );
+        } else {
+            println!(
+                "FINDING  实测节奏与推进剂预算差得超过 30%：**错的项是推力，不是预算**。\
+                 大脑层的律 f_t = k_a·(a_target − a) − k_e·(e·r̂)，k_a = {:.3} N/m ⇒ a 误差 10 km 时它\
+                 只下 100 N —— 限幅 {:.0} N 的 1/{:.0}，所以「满推 1200 s」这个前提根本不成立。\
+                 复原是一阶指数回落，时间常数 τ = M·v/(2·a·k_a) = {:.0} s（与载荷质量、与限幅都无关）。\
+                 加 `--ka-schedule on --ka-far 0.05` 可以让粗带用上推力（250 kg 的节奏 11.8 ks → 6.0 ks）。",
+                k_near,
+                cap,
+                cap / (k_near * 1.0e4),
+                tau(k_near)
+            );
+        }
     }
     let clamps: usize = cases.iter().map(|c| c.clamped).sum();
     if clamps > 0 {
