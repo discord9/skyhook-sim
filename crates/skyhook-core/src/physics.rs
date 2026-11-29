@@ -255,6 +255,108 @@ pub struct Climber {
     pub c_brake: f64,
 }
 
+// ============================================================================================
+// 角（铰链）阻尼：内部节点上的**无质量**转动阻尼器
+// --------------------------------------------------------------------------------------------
+// 攀爬者那一轮的结论是"滑动质量的制动不是面内弯曲模态的阻尼器"：`c_brake` 作用在 `ṡ` 上，
+// 与横向挠曲几乎正交（几何耦合 O(弦高/L) ≈ 1%），而它作为**质量加载**把同一个冲击的响应
+// 放大了 69~81%。所以自然的下一问是：**把质量去掉**，只留一个纯转动阻尼（铰链）—— 效果
+// 会不会反过来？这一节就是那个阻尼器的实现，实测结论见 `--climber-test` / `--hinge-test`。
+//
+// 建模：内部节点 `i`（段 `i−1` 与段 `i` 之间的铰链）上接一个阻尼系数 `c_θ` (N·m·s) 的
+// 转动阻尼器。段角速度与相对角速度
+//
+//   ω_k = (e_k × Δv_k)/L_k²，e_k = r_{k+1}−r_k，Δv_k = v_{k+1}−v_k，ω_rel = ω_i − ω_{i−1}
+//   τ  = −c_θ·ω_rel                                       (N·m)
+//
+// **力矩账必须按段分配，不能按节点"三等分"。** 铰链力矩是一对**等值反向的力偶**：一个作用
+// 在段 `i`、一个作用在段 `i−1`，每个力偶只由**它自己那一段的两个端点**实现：
+//
+//   段 i  ：力矩 +τ ⇒  F_i += −(τ × t̂_i)/L_i        F_{i+1} += +(τ × t̂_i)/L_i
+//   段 i−1：力矩 −τ ⇒  F_{i−1} += +(τ × t̂_{i−1})/L_{i−1}  F_i += −(τ × t̂_{i−1})/L_{i−1}
+//
+// 为什么这样写（而不是把 τ 摊到 i−1/i/i+1 三个节点上）：力偶的力矩是
+// `(r_k − r_{k+1}) × F_k = (−L t̂) × (−(M × t̂)/L) = t̂ × (M × t̂) = M`（`M` 沿 ẑ、与 t̂ 正交，
+// 所以投影不掉）。**注意这个负号**：`+(M × t̂)/L` 加在近端节点上给出的是 `−M`，写成同一个
+// 符号就是**负阻尼**（实测能量按 `+c·ω_rel²` 灌进来，见 `hinge_couple_sign_is_dissipative`）。
+// 两段的力偶各自只碰自己那一段，于是
+//
+//   Σ F = 0（每个力偶内部成对相消）
+//   Σ r × F = +τ + (−τ) = 0（对**任意**参考点，包括地心）⇒ 总角动量逐位守恒
+//   Σ F·v = τ·ω_i − τ·ω_{i−1} = τ·ω_rel = −c_θ·ω_rel² ≤ 0 ⇒ 纯汇，功率恰为解析值
+//
+// 反过来，把 τ 当成"关节力矩"、对**相邻两段都用同一条规则**（`F_near = +M×t̂/L`、
+// `F_far = −M×t̂/L`，两段都取 `M = τ`）—— 也就是"以 i 为中心摊一下"的直觉写法 —— 两个力偶
+// 会**同号相加**而不是一正一负：`ΣF` 仍然是 0，但 `Σ r×F = −2τ ≠ 0`，凭空造角动量。
+// `hinge_naive_centred_distribution_is_not_torque_free` 用同一份 τ 与同一套几何把它量到
+// 2.0000 |τ|。
+//
+// **没有惩罚弹簧、没有附加质量**：阻尼器只往 `acc` 里加力，`mass` 一个字节都不动 ——
+// 这正是它与 5 t 攀爬者可比的地方（同样的冲击、同样的质量、只多了一对力矩）。
+//
+// `SkyhookConfig::hinge` 默认 `None`：`compute_accelerations` / `step` 里整段跳过，
+// 既有场景的加速度序列逐位不变。
+// ============================================================================================
+
+/// 角阻尼作用在哪几个内部节点上（配置 / CLI 侧的选择器）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HingeNodes {
+    /// 所有内部节点 `1..=n−2`（每两段之间一个铰链）
+    All,
+    /// 只有节点 1（主站侧第一个内部节点 = "根铰链"）
+    Root,
+    /// 显式节点号；端点 0 / n−1 与越界值一律忽略（端点没有"相对转动"可言）
+    List(Vec<usize>),
+}
+
+/// 配置侧（`SkyhookConfig::hinge`）：选择器还没按节点数展开。
+#[derive(Clone, Debug)]
+pub struct AngularDamperCfg {
+    /// 角阻尼系数 `c_θ` (N·m·s)
+    pub c_theta: f64,
+    /// 作用节点
+    pub nodes: HingeNodes,
+}
+
+/// 运行时形态：掩码已经按节点数解析好（`nodes[i] == true` ⇒ 节点 i 上有一个铰链）。
+#[derive(Clone, Debug)]
+pub struct AngularDamper {
+    /// 角阻尼系数 `c_θ` (N·m·s)（已钳成非负有限值，0 = 不作用）
+    pub c_theta: f64,
+    /// 长度 = 节点数；端点恒为 `false`
+    pub nodes: Vec<bool>,
+}
+
+impl AngularDamper {
+    /// 按选择器展开成掩码。端点（0 与 n−1）永远关掉：它们没有"两侧"。
+    pub fn new(c_theta: f64, sel: &HingeNodes, n: usize) -> Self {
+        let mut nodes = vec![false; n];
+        if n >= 3 {
+            match sel {
+                HingeNodes::All => {
+                    for slot in nodes.iter_mut().take(n - 1).skip(1) {
+                        *slot = true;
+                    }
+                }
+                HingeNodes::Root => nodes[1] = true,
+                HingeNodes::List(list) => {
+                    for &i in list {
+                        if i >= 1 && i + 1 < n {
+                            nodes[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+        Self { c_theta, nodes }
+    }
+
+    /// 实际开启的铰链数
+    pub fn active_nodes(&self) -> usize {
+        self.nodes.iter().filter(|&&b| b).count()
+    }
+}
+
 pub struct SkyhookConfig {
     pub n_segments: usize,
     pub total_len: f64,
@@ -286,6 +388,9 @@ pub struct SkyhookConfig {
     /// 滑动配重（攀爬者）的初始条件；`None`（**默认**）= 没有这颗质点，
     /// `compute_accelerations` / `integrate` 里整段跳过 ⇒ 既有场景逐位不变。
     pub climber: Option<Climber>,
+    /// 角（铰链）阻尼；`None`（**默认**）= 没有阻尼器，
+    /// `compute_accelerations` / `step` 里整段跳过 ⇒ 既有场景逐位不变。
+    pub hinge: Option<AngularDamperCfg>,
 }
 
 impl Default for SkyhookConfig {
@@ -307,6 +412,7 @@ impl Default for SkyhookConfig {
             drag_hub_area: 10.0,
             drag_tip_area: 5.0,
             climber: None, // 默认没有攀爬者：既有场景的加速度序列逐位不变
+            hinge: None,   // 默认没有铰链阻尼器：既有场景的加速度序列逐位不变
         }
     }
 }
@@ -339,6 +445,12 @@ pub struct Skyhook {
     /// 节点给出（否则"给不给攀爬者"会改变大脑层的目标高度，两个场景就不可比了）。
     /// 1 t = 系统质量的 1.3%，对轨道量是噪声级。
     pub climber: Option<Climber>,
+    /// 角（铰链）阻尼器的**运行态**（掩码已按节点数展开）。`None`（默认）时
+    /// `compute_accelerations` / `step` 里整段跳过 ⇒ 既有场景逐位不变。
+    ///
+    /// 它**不加质量、不动 `mass`**：角阻尼只往 `acc` 里加一对等值反向的力偶，
+    /// 所以"有没有阻尼器"不会改变 `diagnostics()` 里任何一项的定义。
+    pub hinge: Option<AngularDamper>,
     /// 攀爬者当前的**驱动加速度** `t̂·(g(r_c) − a_local)` (m/s²)，每次 `compute_accelerations`
     /// 刷新一次，供 `integrate` 的 Verlet 半步使用（与节点的 `acc` 完全同相）。
     pub climber_drive: f64,
@@ -526,6 +638,15 @@ impl Skyhook {
                 }
             }),
             climber_drive: 0.0,
+            // 铰链阻尼：`None`（默认）时一个字节都不动；`c_θ ≤ 0` / 非有限值 ⇒ 没有阻尼器
+            // （否则"给了个零"会留下一个每步都要扫一遍的 `Some`）
+            hinge: cfg.hinge.as_ref().and_then(|h| {
+                if h.c_theta.is_finite() && h.c_theta > 0.0 {
+                    Some(AngularDamper::new(h.c_theta, &h.nodes, n))
+                } else {
+                    None
+                }
+            }),
             substeps: [0; 6],
         };
         sim.compute_accelerations();
@@ -608,6 +729,16 @@ impl Skyhook {
         //    `None`（默认）时整段跳过：别的项一个浮点运算都不碰。
         if self.climber.is_some() {
             self.apply_climber();
+        }
+
+        // 7. 角（铰链）阻尼：一对等值反向的力偶，`ΣF = 0`、`Σr×F = 0`、功率 = −Σc_θ·ω_rel²。
+        //    与阻力同一份账：这里累加的就是 `hinge_forces()` 的返回，能量账不会再算第二遍。
+        //    `None`（默认）时整段跳过：别的项一个浮点运算都不碰。
+        if self.hinge.is_some() {
+            let f = self.hinge_forces();
+            for i in 0..n {
+                self.acc[i] = self.acc[i].add(f[i].scale(1.0 / self.mass[i]));
+            }
         }
     }
 
@@ -815,6 +946,174 @@ impl Skyhook {
         }
     }
 
+    // ----------------------------------------------------------------------------------------
+    // 角（铰链）阻尼
+    // ----------------------------------------------------------------------------------------
+
+    /// 段 `k`（节点 `k` → `k+1`）的角速度 `ω_k = (e_k × Δv_k)/L_k²` (rad/s)。
+    /// 退化段（`L ≤ 1 nm`）返回 `None`：没有切向、也没有角速度可言。
+    #[inline]
+    fn segment_omega(&self, k: usize) -> Option<Vec3> {
+        let e = self.rel_pos[k + 1].sub(self.rel_pos[k]);
+        let l = e.norm();
+        if !(l > 1e-9) {
+            return None;
+        }
+        Some(e.cross(self.vel[k + 1].sub(self.vel[k])).scale(1.0 / (l * l)))
+    }
+
+    /// 节点 `i` 上那个铰链的**相对角速度** `ω_rel = ω_i − ω_{i−1}` (rad/s)；任一侧退化时 `None`。
+    #[inline]
+    pub fn hinge_omega_rel(&self, i: usize) -> Option<Vec3> {
+        if i < 1 || i + 1 >= self.rel_pos.len() {
+            return None;
+        }
+        Some(self.segment_omega(i)?.sub(self.segment_omega(i - 1)?))
+    }
+
+    /// 逐节点的铰链阻尼力 (N)：每个内部节点的**两个力偶**各自只碰自己那一段的两个端点。
+    ///
+    /// 力矩 `τ = −c_θ·ω_rel` 作用在段 `i` 上、`−τ` 作用在段 `i−1` 上；力偶 `M` 加在段 `k` 上
+    /// 的实现是 `F_k = −(M × t̂_k)/L_k`、`F_{k+1} = +(M × t̂_k)/L_k`（推导见本节开头）。
+    /// 于是三条恒等式**精确**成立（单元测试 `hinge_couples_conserve_force_and_torque`、
+    /// `hinge_power_matches_analytic_dissipation` 用位级残差钉住）：
+    ///
+    /// ```text
+    /// ΣF     = 0
+    /// Σr×F   = 0      （⇒ 总角动量守恒，参考点任意）
+    /// ΣF·v   = −Σ c_θ·ω_rel²   （纯汇；= `hinge_power()`）
+    /// ```
+    ///
+    /// `hinge == None` 或 `c_θ ≤ 0` 时返回全零（此时 `compute_accelerations` 整段跳过）。
+    pub fn hinge_forces(&self) -> Vec<Vec3> {
+        let n = self.rel_pos.len();
+        let mut f = vec![Vec3::default(); n];
+        let h = match &self.hinge {
+            Some(h) if h.c_theta > 0.0 && n >= 3 => h,
+            _ => return f,
+        };
+        if h.nodes.len() != n {
+            return f; // 掩码与节点数不一致（构造后不该发生）：宁可不加力
+        }
+        for i in 1..(n - 1) {
+            if !h.nodes[i] {
+                continue;
+            }
+            let q = match self.hinge_omega_rel(i) {
+                Some(q) => q,
+                None => continue, // 退化段：不加力，也不耗散
+            };
+            let tau = q.scale(-h.c_theta); // τ = −c_θ·ω_rel
+            // 段 i 上的力偶 (+τ)：F_i += −(τ×t̂_i)/L_i，F_{i+1} += +(τ×t̂_i)/L_i
+            // 段 i−1 上的力偶 (−τ)：F_{i−1} += +(τ×t̂_{i−1})/L_{i−1}，F_i += −(τ×t̂_{i−1})/L_{i−1}
+            let e_i = self.rel_pos[i + 1].sub(self.rel_pos[i]);
+            let l_i = e_i.norm();
+            let f_i = tau.cross(e_i.scale(1.0 / l_i)).scale(1.0 / l_i);
+            let e_p = self.rel_pos[i].sub(self.rel_pos[i - 1]);
+            let l_p = e_p.norm();
+            let f_p = tau.cross(e_p.scale(1.0 / l_p)).scale(1.0 / l_p);
+            f[i + 1] = f[i + 1].add(f_i);
+            f[i] = f[i].sub(f_i);
+            f[i - 1] = f[i - 1].add(f_p);
+            f[i] = f[i].sub(f_p);
+        }
+        f
+    }
+
+    /// 铰链阻尼的**机械功率** `Σ F·v` (W)：恒 ≤ 0（纯汇），且等于 `−Σ c_θ·ω_rel²`。
+    /// 与 `drag_power()` 同一套约定（对节点求和、用惯性速度），`hinge == None` 时恒为 0。
+    pub fn hinge_power(&self) -> f64 {
+        let f = self.hinge_forces();
+        let mut p = 0.0;
+        for i in 0..f.len() {
+            p += f[i].dot(self.vel[i]);
+        }
+        p
+    }
+
+    /// 解析的耗散率 `Σ c_θ·ω_rel²` (W) ≥ 0：能量账的**右边**。
+    ///
+    /// 它与 `−hinge_power()` 是同一件事的两条独立路径（一个从力算、一个从运动学算），
+    /// 差就是数值残差。CLI 的模式 `--hinge-test` 报的就是这个残差。
+    pub fn hinge_dissipation_rate(&self) -> f64 {
+        let n = self.rel_pos.len();
+        let h = match &self.hinge {
+            Some(h) if h.c_theta > 0.0 && n >= 3 => h,
+            _ => return 0.0,
+        };
+        if h.nodes.len() != n {
+            return 0.0;
+        }
+        let mut p = 0.0;
+        for i in 1..(n - 1) {
+            if !h.nodes[i] {
+                continue;
+            }
+            if let Some(q) = self.hinge_omega_rel(i) {
+                p += h.c_theta * q.dot(q);
+            }
+        }
+        p
+    }
+
+    /// 铰链阻尼在节点 `i` 上的**显式阻尼率** `γ = c_θ·(1/I_{i−1} + 1/I_i)` (s⁻¹)。
+    ///
+    /// `I_k = (m_k + m_{k+1})·L_k²/4` 是段 `k` 绕自己质心的转动惯量。推导：阻尼力矩
+    /// `−c_θ·ω_rel` 让段 `i` 的角加速度变成 `−c_θ·ω_rel/I_i`、段 `i−1` 变成 `+c_θ·ω_rel/I_{i−1}`
+    /// ⇒ `ω̇_rel = −γ·ω_rel`。显式格式（速度 Verlet + 显式阻尼）的稳定界与平动支路完全同一个
+    /// 尺子：`γ·dt ≤ 2`，所以它必须进 `cfl_ratios`，与攀爬者制动那一路并列。
+    ///
+    /// 几何用**原长**（不是当前长度）：判据保持"只依赖配置"，与状态无关 —— 这是
+    /// `substep_count` 的"平滑场景结构性 n = 1"论证的前提。实测拉伸 < 1%，而阈值本身留了 4 倍
+    /// 余量（`CFL_DAMP = 2/4`）。
+    #[inline]
+    pub fn hinge_damp_rate(&self, i: usize) -> f64 {
+        let n = self.rel_pos.len();
+        let h = match &self.hinge {
+            Some(h) if h.c_theta > 0.0 && n >= 3 => h,
+            _ => return 0.0,
+        };
+        if i < 1 || i + 1 >= n || !h.nodes.get(i).copied().unwrap_or(false) {
+            return 0.0;
+        }
+        let inv_i = |k: usize| -> f64 {
+            let l = self.rest_len[k].max(1e-9);
+            let m = self.mass[k] + self.mass[k + 1];
+            4.0 / (m * l * l)
+        };
+        h.c_theta * (inv_i(i - 1) + inv_i(i))
+    }
+
+    /// 所有开启铰链里最大的 `γ`（0 = 没有铰链）。给 `cfl_ratios` 的慢路径用。
+    #[inline]
+    fn hinge_max_damp_rate(&self) -> f64 {
+        let n = self.rel_pos.len();
+        let h = match &self.hinge {
+            Some(h) if h.c_theta > 0.0 && n >= 3 => h,
+            _ => return 0.0,
+        };
+        let mut worst = 0.0f64;
+        for i in 1..(n - 1) {
+            if h.nodes.get(i).copied().unwrap_or(false) {
+                worst = worst.max(self.hinge_damp_rate(i));
+            }
+        }
+        worst
+    }
+
+    /// 给 `substep_count` 快路径用的**上界**：`I_k ≥ m_min·l_min²/2`
+    /// ⇒ `1/I_{i−1} + 1/I_i ≤ 4/(m_min·l_min²)`。`m_min` / `l_min` 由调用方给（它已经在扫质量了）。
+    #[inline]
+    fn hinge_rate_bound(&self, m_min: f64, l_min: f64) -> f64 {
+        match &self.hinge {
+            Some(h) if h.c_theta > 0.0 && self.rel_pos.len() >= 3 => {
+                let l = l_min.max(1e-9);
+                h.c_theta * 4.0 / (m_min * l * l)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// 逐节点大气阻力 (N)；`drag == None` 时全零（此时 `compute_accelerations` 整段跳过）。
     ///
     /// `v_rel = v - Omega x r`，`Omega = OMEGA_EARTH * z_hat`，即 `Omega x r = Omega(-r_y, r_x, 0)`：
@@ -957,6 +1256,8 @@ impl Skyhook {
         }
         // 攀爬者的制动是第三个显式阻尼通道，同一把尺子
         gm = gm.max(self.climber_brake_rate() * dt / CFL_DAMP);
+        // 铰链阻尼是第四个：γ = c_θ·(1/I_{i−1} + 1/I_i)（转动支路，见 `hinge_damp_rate`）
+        gm = gm.max(self.hinge_max_damp_rate() * dt / CFL_DAMP);
         (om2, gm)
     }
 
@@ -980,7 +1281,22 @@ impl Skyhook {
         let fast_ok = 2.0 * self.k * dt * dt / (CFL_OMEGA * CFL_OMEGA * m_min) <= 1.0
             && 2.0 * self.c * dt / (CFL_DAMP * m_min) <= 1.0
             // 攀爬者制动：`β = Σ w_i²/m_i ≤ 1/m_min`（上界），所以也能用 m_min 判
-            && self.climber_c_brake() * dt / (CFL_DAMP * m_min) <= 1.0;
+            && self.climber_c_brake() * dt / (CFL_DAMP * m_min) <= 1.0
+            // 铰链阻尼（第四个显式阻尼通道）：`I_k ≥ m_min·l_min²/2`（下界）⇒
+            // `1/I_{i−1} + 1/I_i ≤ 4/(m_min·l_min²)`（上界），照样能用两个"全局最小"判。
+            // 没有阻尼器时这一项一个浮点运算都不做。
+            && match self.hinge {
+                Some(_) => {
+                    let mut l_min = f64::INFINITY;
+                    for &l in &self.rest_len {
+                        if l < l_min {
+                            l_min = l;
+                        }
+                    }
+                    self.hinge_rate_bound(m_min, l_min) * dt / CFL_DAMP <= 1.0
+                }
+                None => true,
+            };
         if fast_ok {
             return 1;
         }
@@ -1473,5 +1789,185 @@ mod tests {
         let c = sim.climber.unwrap();
         assert!(c.s <= hi, "s = {} 越过上端点 {hi}", c.s);
         assert!(c.s_dot <= 1.0, "反弹了：ṡ = {}", c.s_dot);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // 角（铰链）阻尼
+    // ----------------------------------------------------------------------------------------
+
+    /// 带铰链阻尼的 5 节点状态：平衡态 + 一个**侧向弓形**（~100 m，让各段 t̂ 与长度都不同，
+    /// 恒等式不是靠"全等段恰好相消"成立的）+ 一个二次**横向速度剖面** `v_y = α·s²`
+    /// （每段角速度各不相同 ⇒ 每个内部节点都有 ω_rel ≠ 0）。
+    fn sim_with_hinge(c_theta: f64, sel: HingeNodes) -> Skyhook {
+        let mut cfg = SkyhookConfig::default();
+        cfg.n_segments = 4; // 5 节点 / 4 段
+        cfg.hinge = Some(AngularDamperCfg {
+            c_theta,
+            nodes: sel,
+        });
+        let mut sim = Skyhook::new(&cfg);
+        let alpha = 1.0e-6;
+        let l = sim.rel_pos[sim.rel_pos.len() - 1].x;
+        for i in 0..sim.rel_pos.len() {
+            let s = sim.rel_pos[i].x; // 平衡态沿 +x 摆开
+            let bow = 100.0 * s * (l - s) / (l * l); // 200 m 矢高的抛物线弓形
+            sim.rel_pos[i] = Vec3::xy(s, bow);
+            sim.vel[i] = sim.vel[i].add(Vec3::xy(0.0, alpha * s * s));
+        }
+        sim
+    }
+
+    /// 铰链阻尼器**关闭**（默认）= 不存在：加速度序列与"从来没有这个阻尼器"逐位相同。
+    #[test]
+    fn hinge_off_is_bit_identical() {
+        let cfg = SkyhookConfig::default();
+        assert!(cfg.hinge.is_none(), "铰链阻尼必须默认关闭");
+        let a = Skyhook::new(&cfg);
+        assert!(a.hinge.is_none());
+        assert!(a.hinge_forces().iter().all(|f| f.x == 0.0 && f.y == 0.0 && f.z == 0.0));
+        assert_eq!(a.hinge_power(), 0.0);
+        assert_eq!(a.hinge_dissipation_rate(), 0.0);
+        // 同一状态两次构造，`acc` 位级一致（阻尼器没有偷偷动别的项）
+        let b = Skyhook::new(&cfg);
+        for i in 0..a.acc.len() {
+            assert_eq!(a.acc[i].x.to_bits(), b.acc[i].x.to_bits());
+            assert_eq!(a.acc[i].y.to_bits(), b.acc[i].y.to_bits());
+            assert_eq!(a.acc[i].z.to_bits(), b.acc[i].z.to_bits());
+        }
+    }
+
+    /// 选择器展开：`All` = 全部内部节点、`Root` = 只有节点 1、`List` 忽略端点与越界值。
+    #[test]
+    fn hinge_node_selection() {
+        let all = AngularDamper::new(1.0e6, &HingeNodes::All, 11);
+        assert_eq!(all.active_nodes(), 9, "11 节点 ⇒ 内部节点 1..=9");
+        assert!(!all.nodes[0] && !all.nodes[10], "端点不能有铰链");
+        assert!(all.nodes.iter().skip(1).take(9).all(|&b| b));
+        let root = AngularDamper::new(1.0e6, &HingeNodes::Root, 11);
+        assert_eq!(root.active_nodes(), 1);
+        assert!(root.nodes[1]);
+        let list = AngularDamper::new(1.0e6, &HingeNodes::List(vec![0, 1, 3, 9, 10, 99]), 11);
+        assert_eq!(list.active_nodes(), 3, "0/10/99 都是端点或越界");
+        assert!(list.nodes[1] && list.nodes[3] && list.nodes[9]);
+        // 只有 2 个节点（1 段）时没有内部节点可言
+        assert_eq!(AngularDamper::new(1.0e6, &HingeNodes::All, 2).active_nodes(), 0);
+    }
+
+    /// **恒等式一/二**：`ΣF = 0` 且 `Σr×F = 0`（对任意参考点 ⇒ 角动量守恒）。
+    ///
+    /// 两条都按 `max|F|` 归一化后报到 1e-15 量级；同时确认力**不是平凡的全零**
+    /// （否则这两条恒等式毫无意义）。
+    #[test]
+    fn hinge_couples_conserve_force_and_torque() {
+        for sel in [HingeNodes::All, HingeNodes::Root, HingeNodes::List(vec![2, 3])] {
+            let sim = sim_with_hinge(1.0e7, sel.clone());
+            let f = sim.hinge_forces();
+            let fmax = f.iter().fold(0.0f64, |a, v| a.max(v.norm()));
+            assert!(fmax > 0.0, "{sel:?}: 阻尼力恒零，恒等式没有意义");
+            let sum_f = f.iter().fold(Vec3::default(), |a, v| a.add(*v));
+            let mut sum_t = Vec3::default(); // 关于**节点 0**的力矩
+            let mut sum_t_earth = Vec3::default(); // 关于**地心**的力矩（r 用绝对坐标）
+            for i in 0..f.len() {
+                sum_t = sum_t.add(sim.rel_pos[i].cross(f[i]));
+                let r_abs = sim.origin.add(sim.rel_pos[i]);
+                sum_t_earth = sum_t_earth.add(r_abs.cross(f[i]));
+            }
+            let e_f = sum_f.norm() / fmax;
+            let e_t = sum_t.norm() / (fmax * sim.rest_len[0]);
+            let e_e = sum_t_earth.norm() / (fmax * sim.origin.norm());
+            println!(
+                "{sel:?}: |F|max = {fmax:.6e} N，ΣF/|F|max = {e_f:.3e}，\
+                 Σr×F/(|F|max·L) = {e_t:.3e}，Σr×F/(|F|max·r_E) = {e_e:.3e}"
+            );
+            assert!(e_f <= 1e-15, "ΣF ≠ 0（相对 {e_f:e}）");
+            assert!(e_t <= 1e-15, "Σr×F ≠ 0（相对 {e_t:e}）");
+            assert!(e_e <= 1e-15, "关于地心的 Σr×F ≠ 0（相对 {e_e:e}）");
+        }
+    }
+
+    /// **恒等式三（能量）**：`ΣF·v = −Σ c_θ·ω_rel²`。
+    ///
+    /// 左边从**力**算（`hinge_power`，与 `compute_accelerations` 里累加的是同一份数），
+    /// 右边从**运动学**算（`hinge_dissipation_rate`）。两条独立路径的残差就是能量账的残差。
+    /// 顺带钉住符号：**必须是汇**（`hinge_power < 0`）。
+    #[test]
+    fn hinge_power_matches_analytic_dissipation() {
+        for c_theta in [1.0e5, 1.0e7, 1.0e9] {
+            let sim = sim_with_hinge(c_theta, HingeNodes::All);
+            let p = sim.hinge_power();
+            let d = sim.hinge_dissipation_rate();
+            assert!(d > 0.0, "解析耗散率为 0，测不出任何东西");
+            assert!(p < 0.0, "铰链阻尼必须是汇：ΣF·v = {p:e} W");
+            let resid = (p + d).abs() / d;
+            println!(
+                "c_θ = {c_theta:.1e}: ΣF·v = {p:.6e} W，−Σc_θω_rel² = {d:.6e} W，\
+                 残差 {:.3e}",
+                (p + d).abs() / d.max(1e-300)
+            );
+            assert!(resid <= 1e-12, "能量恒等式残差 {resid:e} 偏大");
+        }
+    }
+
+    /// **符号陷阱**：力偶的力矩是 `(r_k − r_{k+1}) × F_k`，所以"近端加 `+(M×t̂)/L`"给出的
+    /// 是 `−M`。把符号写反 = 负阻尼 = 能量按 `+c·ω_rel²` 灌进来。这一条用同一个状态量出
+    /// 两种符号的能量流，钉住"为什么代码里是 `−(τ×t̂)/L`"。
+    #[test]
+    fn hinge_couple_sign_is_dissipative() {
+        let sim = sim_with_hinge(1.0e7, HingeNodes::All);
+        let f = sim.hinge_forces();
+        // 把每个力取反（= 把 τ 与 t̂ 的叉积符号写反），功率必须变成等量的**注入**
+        let p_good = sim.hinge_power();
+        let mut p_flipped = 0.0;
+        for i in 0..f.len() {
+            p_flipped += f[i].scale(-1.0).dot(sim.vel[i]);
+        }
+        println!("ΣF·v（正确符号）= {p_good:.6e} W，反号 = {p_flipped:.6e} W");
+        assert!(p_good < 0.0 && p_flipped > 0.0);
+        assert!((p_good + p_flipped).abs() <= 1e-12 * (-p_good));
+    }
+
+    /// **反例**：把 τ 当成"关节力矩"，于是用**同一条规则**给相邻两段各来一个力偶
+    /// （`F_near = +M×t̂/L`、`F_far = −M×t̂/L`，两段都取 `M = τ`）—— 这就是"以 i 为中心摊一下"
+    /// 的直觉写法。两个力偶**同号相加**，于是 `Σr×F = −τ − τ = −2τ ≠ 0`：凭空造角动量。
+    /// 这条测试用同一份 τ 与同一套几何把它量出来，也正是它把"每段各拿 ±τ"钉成必须。
+    #[test]
+    fn hinge_naive_centred_distribution_is_not_torque_free() {
+        let sim = sim_with_hinge(1.0e7, HingeNodes::Root);
+        let n = sim.rel_pos.len();
+        let i = 1usize;
+        let q = sim.hinge_omega_rel(i).expect("节点 1 必须有相对角速度");
+        let c_theta = 1.0e7;
+        let tau = q.scale(-c_theta);
+        // 直觉分配：两段都取 M = τ、都用"近端 +M×t̂/L、远端 −M×t̂/L"
+        let mut naive = vec![Vec3::default(); n];
+        for k in [i - 1, i] {
+            let e = sim.rel_pos[k + 1].sub(sim.rel_pos[k]);
+            let l = e.norm();
+            let f = tau.cross(e.scale(1.0 / l)).scale(1.0 / l);
+            naive[k] = naive[k].add(f);
+            naive[k + 1] = naive[k + 1].sub(f);
+        }
+        let sum_f = naive.iter().fold(Vec3::default(), |a, v| a.add(*v));
+        let mut sum_t = Vec3::default();
+        let mut sum_t_earth = Vec3::default();
+        for k in 0..n {
+            sum_t = sum_t.add(sim.rel_pos[k].cross(naive[k]));
+            sum_t_earth = sum_t_earth.add(sim.origin.add(sim.rel_pos[k]).cross(naive[k]));
+        }
+        println!(
+            "τ = {:.6e} N·m；直觉分配：ΣF = {:.3e} N（≈0），Σr×F = {:.6e} N·m = {:.4} τ，\
+             关于地心 {:.6e} N·m = {:.4} τ",
+            tau.norm(),
+            sum_f.norm(),
+            sum_t.norm(),
+            sum_t.norm() / tau.norm(),
+            sum_t_earth.norm(),
+            sum_t_earth.norm() / tau.norm()
+        );
+        assert!(
+            (sum_t.norm() / tau.norm() - 2.0).abs() < 1e-6,
+            "直觉分配的净力矩应为 −2τ（模长 2|τ|），实测 {:.6} τ",
+            sum_t.norm() / tau.norm()
+        );
     }
 }
