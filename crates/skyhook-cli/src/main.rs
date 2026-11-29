@@ -3644,6 +3644,24 @@ fn exchange_ratio() -> f64 {
     r
 }
 
+/// `--inbound-dv <m/s>`：入站载荷相对末端的**切向顺行**速度。默认 **−1** = 不用它，
+/// 走下面那条"末端所在高度上的圆轨道"的物理推导（既有表格逐位不变）。
+///
+/// 为什么要这个旋钮：1244 m/s 的迎头速度不是定律，而是"入站由更低的设施送来、正好在那儿"
+/// 这一个设计选择的后果。真实交换站会在**相对速度很小**的时候交接（同轨/同站资源），
+/// 这一档就是量"把交接速度降下来能买到什么"。
+fn inbound_dv_arg() -> Option<f64> {
+    let v = oop_arg("--inbound-dv", -1.0);
+    if v < 0.0 {
+        return None;
+    }
+    if !v.is_finite() {
+        eprintln!("警告: --inbound-dv {v} 不是有限数，按默认（物理推导）处理");
+        return None;
+    }
+    Some(v)
+}
+
 /// 入站载荷在末端处的**相对速度**：载荷在末端当前半径上做**圆轨道、顺行切向**飞行。
 ///
 /// 为什么是这条轨道（而不是随便给个速度）：末端在 tip-down 时位于整条系绳的最低点
@@ -3661,7 +3679,12 @@ fn inbound_dv(sim: &Skyhook) -> Vec3 {
     let rn = r.norm();
     let rhat = r.scale(1.0 / rn);
     let that = Vec3::new(0.0, 0.0, 1.0).cross(rhat);
-    rhat.scale(0.0).add(that.scale((MU / rn).sqrt())).sub(sim.vel[tip])
+    match inbound_dv_arg() {
+        // 显式给定：**纯切向顺行**、模长就是它（不含径向分量，是干净的交接）
+        Some(v) => that.scale(v),
+        // 默认：末端所在高度上的圆轨道速度减掉末端速度（原样的向量减法，逐位不变）
+        None => rhat.scale(0.0).add(that.scale((MU / rn).sqrt())).sub(sim.vel[tip]),
+    }
 }
 
 /// 一圈的"装货"序列（tip-down 时调用**一次**，只抓一次）：
@@ -4363,6 +4386,10 @@ struct DutyCase {
     min_tip_down_km: f64,
     /// 平均复原等待 (s)
     mean_wait_s: f64,
+    /// 每圈的 Δv（与 `--campaign` 同一套动量记账：捕获前 vs 抛载后的质心半长轴差）
+    dv_mean: f64,
+    /// 全程累计松弛 (s)
+    slack_s: f64,
     fail: Option<FailKind>,
     /// 抛载请求被末端质量保底钳住的次数（应恒为 0）
     clamped: usize,
@@ -4423,6 +4450,10 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
 
     let mut captures: Vec<f64> = Vec::new();
     let mut waits: Vec<f64> = Vec::new();
+    // 每圈的 Δv 记账（与 --campaign 同口径）：捕获前的 a/v_cm，抛载后的 a
+    let mut dvs: Vec<f64> = Vec::new();
+    let mut a_pre = sma(cm_init, vcm_init);
+    let mut v_pre = vcm_init.norm();
     let mut fail: Option<FailKind> = None;
     let mut clamped = 0usize;
     let mut next_capture_t = std::f64::consts::PI / cfg.omega; // 首次 tip-down
@@ -4444,6 +4475,10 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
         match st {
             St::Capture => {
                 if t >= next_capture_t && align < -0.999 {
+                    // 记账必须在抓取**之前**取（抓取会改质心状态）
+                    let (cmp, vcm, _, _) = sim.diagnostics();
+                    a_pre = sma(cmp, vcm);
+                    v_pre = vcm.norm();
                     clamped += exchange_catch(&mut sim, mass_kg, exchange_ratio());
                     captures.push(t);
                     st = St::Release;
@@ -4458,6 +4493,10 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
                     if m_actual < mass_kg {
                         clamped += 1;
                     }
+                    // 抛载**之后**的质心状态才是这一圈的终点
+                    let (cmp, vcm, _, _) = sim.diagnostics();
+                    let a_post = sma(cmp, vcm);
+                    dvs.push(0.5 * v_pre * ((a_post - a_pre) / a_pre).abs());
                     st = St::Recover;
                     release_t = t;
                 }
@@ -4602,6 +4641,12 @@ fn run_duty_case(mass_kg: f64) -> DutyCase {
         } else {
             waits.iter().sum::<f64>() / waits.len() as f64
         },
+        dv_mean: if dvs.is_empty() {
+            0.0
+        } else {
+            dvs.iter().sum::<f64>() / dvs.len() as f64
+        },
+        slack_s: slack_steps_total as f64 * dt,
         fail,
         clamped,
     }
@@ -4674,9 +4719,9 @@ fn run_campaign_duty_mode() {
     }
 
     println!(
-        "{:>8} | {:>4} | {:>9} | {:>7} | {:>12} | {:>10} | {:>10} | {:>12} | {:>10} | {:>11} | {:>10} | {}",
+        "{:>8} | {:>4} | {:>9} | {:>7} | {:>12} | {:>10} | {:>10} | {:>12} | {:>7} | {:>10} | {:>11} | {:>10} | {:>11} | {}",
         "质量kg", "件数", "节奏s", "件/天", "通过量(t/天)", "推力占空比", "峰值推力N",
-        "峰值T_hub_kN", "最小末端km", "门限余量km", "平均复原s", "结论"
+        "峰值T_hub_kN", "松弛s", "最小末端km", "门限余量km", "平均复原s", "Δv(m/s/圈)", "结论"
     );
     for c in cases.iter() {
         let thr = match c.throughput_t_day {
@@ -4689,7 +4734,7 @@ fn run_campaign_duty_mode() {
             "-".to_string()
         };
         println!(
-            "{:>8.0} | {:>4} | {:>9} | {:>7.2} | {:>12} | {:>9.1}% | {:>10.0} | {:>12.1} | {:>10.1} | {:>11.1} | {:>10.0} | {}",
+            "{:>8.0} | {:>4} | {:>9} | {:>7.2} | {:>12} | {:>9.1}% | {:>10.0} | {:>12.1} | {:>7.2} | {:>10.1} | {:>11.1} | {:>10.0} | {:>11.3} | {}",
             c.mass_kg,
             c.payloads,
             cad,
@@ -4698,9 +4743,11 @@ fn run_campaign_duty_mode() {
             100.0 * c.thrust_duty,
             c.thrust_max_n,
             c.peak_hub_kn,
+            c.slack_s,
             c.min_tip_instant_km,
             c.min_tip_down_km - gate_km,
             c.mean_wait_s,
+            c.dv_mean,
             c.label()
         );
     }

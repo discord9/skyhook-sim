@@ -81,7 +81,8 @@ def run_campaign():
 #      峰值张力/最小末端/门限余量/平均复原/结论
 DUTY_COLS = [
     "mass", "payloads", "cadence", "per_day", "throughput", "duty_pct",
-    "peak_thrust", "peak_hub_kn", "min_tip_km", "margin_km", "wait_s", "verdict",
+    "peak_thrust", "peak_hub_kn", "slack_s", "min_tip_km", "margin_km", "wait_s",
+    "dv_ms", "verdict",
 ]
 DUTY_PAYLOADS = 6
 DUTY_MAX_WAIT = 20000.0
@@ -118,10 +119,12 @@ def parse_duty(stdout):
                     "duty_pct": float(f[5].rstrip("%")),
                     "peak_thrust": float(f[6]),
                     "peak_hub_kn": float(f[7]),
-                    "min_tip_km": float(f[8]),
-                    "margin_km": float(f[9]),
-                    "wait_s": float(f[10]),
-                    "verdict": f[11],
+                    "slack_s": float(f[8]),
+                    "min_tip_km": float(f[9]),
+                    "margin_km": float(f[10]),
+                    "wait_s": float(f[11]),
+                    "dv_ms": float(f[12]),
+                    "verdict": f[13],
                 }
             )
         except ValueError:
