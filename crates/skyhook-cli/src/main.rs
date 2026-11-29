@@ -3687,6 +3687,102 @@ fn inbound_dv(sim: &Skyhook) -> Vec3 {
     }
 }
 
+/// 一圈"交换账"的快照：捕获前 / 抛载后各取一次。
+///
+/// 拆分用的恒等式（全部从状态直接算，不引入任何新物理）：
+///   `E_orb = ½M v_cm² − μ M / r_cm`（质心二体能量）⇒ `a = −μM/(2 E_orb)`
+///   转动能 `E_spin = ½ I ω² = h_rel²/(2I)`，`I = Σ m_i|ρ_i|²`、`h_rel = Σ m_i ρ_i×u_i`（绕质心）
+///   全系统机械能 `E_sys` 由 `diagnostics()` 给（含弹性能）⇒ 形变项 `E_def = E_sys − E_orb − E_spin`
+///   质心相对**弦的几何中点**的偏移 `cm_off`（载荷挂在末端半个自转周期时它就会动）
+#[derive(Clone, Copy, Default)]
+struct ExchSnap {
+    e_orb: f64,
+    e_sys: f64,
+    e_spin: f64,
+    inertia: f64,
+    omega: f64,
+    cm_off: f64,
+    a: f64,
+    r: f64,
+    v: f64,
+    h_mag: f64,
+    h_dir_deg: f64,
+    m_tot: f64,
+}
+
+fn exch_snap(sim: &Skyhook) -> ExchSnap {
+    let n = sim.rel_pos.len();
+    let (cm, vcm, e_sys, h) = sim.diagnostics();
+    let m_tot: f64 = sim.mass.iter().sum();
+    let mut inertia = 0.0f64;
+    let mut hz = 0.0f64;
+    for i in 0..n {
+        let rho = sim.origin.add(sim.rel_pos[i]).sub(cm);
+        let u = sim.vel[i].sub(vcm);
+        inertia += sim.mass[i] * rho.dot(rho);
+        hz += sim.mass[i] * (rho.x * u.y - rho.y * u.x);
+    }
+    let omega = if inertia > 0.0 { hz / inertia } else { 0.0 };
+    let r = cm.norm();
+    let v = vcm.norm();
+    let e_orb = 0.5 * m_tot * v * v - MU * m_tot / r;
+    let mid = sim.origin.add(sim.rel_pos[0].add(sim.rel_pos[n - 1]).scale(0.5));
+    let hmag = h.norm();
+    ExchSnap {
+        e_orb,
+        e_sys,
+        e_spin: if inertia > 0.0 { 0.5 * hz * hz / inertia } else { 0.0 },
+        inertia,
+        omega,
+        cm_off: cm.sub(mid).norm(),
+        a: -MU * m_tot / (2.0 * e_orb),
+        r,
+        v,
+        h_mag: hmag,
+        h_dir_deg: if hmag > 0.0 {
+            (h.z / hmag).clamp(-1.0, 1.0).acos().to_degrees()
+        } else {
+            0.0
+        },
+        m_tot,
+    }
+}
+
+/// 一圈的四桶账（单位都用 km，最后一行是残差）
+#[derive(Clone, Copy, Default)]
+struct ExchCycle {
+    da_total: f64,
+    da_measured: f64,
+    h_dir_before: f64,
+    h_dir_after: f64,
+    da_momentum: f64,
+    da_spin: f64,
+    da_thermal: f64,
+    da_cmass: f64,
+    da_def_check: f64,
+    d_cmoff: f64,
+    d_omega: f64,
+    d_h: f64,
+    h_before: f64,
+    h_after: f64,
+    omega_before: f64,
+    omega_after: f64,
+    inertia: f64,
+    cm_off_before: f64,
+    cm_off_after: f64,
+    dv_rel: f64,
+    k: f64,
+    r_before: f64,
+    r_after: f64,
+    v_before: f64,
+    v_after: f64,
+}
+
+/// 把一圈的能量账换成 Δa：`Δa = 2a²·ΔE/(μM)`（圆轨道附近的线性化，误差 O(Δa/a)）。
+fn da_from_energy(a: f64, m_tot: f64, de: f64) -> f64 {
+    2.0 * a * a * de / (MU * m_tot) / 1000.0 // km
+}
+
 /// 一圈的"装货"序列（tip-down 时调用**一次**，只抓一次）：
 ///   * `r = 0`（老的单向战役）：出站载荷 `m_out` 以**抓取误差** `capture_dv()` 被捕获
 ///     ⇒ 与历史 `--campaign` 逐位相同；
@@ -3870,6 +3966,57 @@ struct CampaignCase {
     elapsed_s: f64,
     /// 抛载请求被末端质量保底钳住的次数（本战役里应为 0：末端 5 t >> 保底 200 kg）
     clamped: usize,
+    /// 交换账（`--campaign-exchange > 0` 才有）：逐圈四桶分解的累计
+    exch: Option<ExchSum>,
+}
+
+/// 逐圈四桶账的累计
+#[derive(Clone, Copy, Default)]
+struct ExchSum {
+    cycles: f64,
+    da_total: f64,
+    da_measured: f64,
+    da_momentum: f64,
+    da_spin: f64,
+    da_thermal: f64,
+    da_cmass: f64,
+    da_def: f64,
+    d_cmoff: f64,
+    omega_before: f64,
+    omega_after: f64,
+    d_omega: f64,
+    h_before: f64,
+    h_after: f64,
+    h_dir_before: f64,
+    h_dir_after: f64,
+    inertia: f64,
+    dv_rel: f64,
+}
+
+impl ExchSum {
+    fn add(&mut self, c: &ExchCycle) {
+        self.cycles += 1.0;
+        self.da_total += c.da_total;
+        self.da_measured += c.da_measured;
+        self.da_momentum += c.da_momentum;
+        self.da_spin += c.da_spin;
+        self.da_thermal += c.da_thermal;
+        self.da_cmass += c.da_cmass;
+        self.da_def += c.da_def_check;
+        self.d_cmoff += c.d_cmoff;
+        self.omega_before += c.omega_before;
+        self.omega_after += c.omega_after;
+        self.d_omega += c.d_omega;
+        self.h_before += c.h_before;
+        self.h_after += c.h_after;
+        self.h_dir_before += c.h_dir_before;
+        self.h_dir_after += c.h_dir_after;
+        self.inertia += c.inertia;
+        self.dv_rel += c.dv_rel;
+    }
+    fn m(&self, x: f64) -> f64 {
+        if self.cycles > 0.0 { x / self.cycles } else { 0.0 }
+    }
 }
 
 impl CampaignCase {
@@ -3934,6 +4081,15 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     // "末端到底有没有进大气"，早先版本就是在这里错的。
     let perigee_alt = |a_rad: f64, e: f64| a_rad * (1.0 - e) - R_EARTH;
 
+    // ---- 交换账：捕获前 / 抛载后各取一次快照 + 载荷带进带出的能量
+    let ratio = exchange_ratio();
+    let mut snap_before = ExchSnap::default();
+    let mut p_in = 0.0f64;
+    let mut p_drop = 0.0f64;
+    let mut e_diss = 0.0f64;
+    let mut dv_rel_now = 0.0f64;
+    let mut led = ExchSum::default();
+
     let mut cycles: Vec<CampaignCycle> = Vec::new();
     let mut fail: Option<FailKind> = None;
     let mut clamped = 0usize;
@@ -3968,7 +4124,29 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
                 let (cmp, vcm, _, _) = sim.diagnostics();
                 a_pre = sma(cmp, vcm);
                 v_pre = vcm.norm();
-                clamped += exchange_catch(&mut sim, mass_kg, exchange_ratio());
+                // 交换账：抓取前的快照 + 入站载荷带进来的能量 + 非弹性损失
+                snap_before = exch_snap(&sim);
+                if ratio > 0.0 {
+                    let tip = n_node - 1;
+                    let r_tip = sim.origin.add(sim.rel_pos[tip]);
+                    let rn = r_tip.norm();
+                    let dv_in = inbound_dv(&sim);
+                    let m_in = ratio * mass_kg;
+                    let v_p = sim.vel[tip].add(dv_in);
+                    p_in = m_in * (0.5 * v_p.dot(v_p) - MU / rn);
+                    let m_tip = sim.mass[tip];
+                    e_diss = 0.5 * (m_in * m_tip / (m_in + m_tip)) * dv_in.dot(dv_in);
+                    dv_rel_now = dv_in.norm();
+                }
+                clamped += exchange_catch(&mut sim, mass_kg, ratio);
+                if ratio > 1.0 {
+                    // 底部就地交付的下行货：带走的是合并后末端的速度
+                    let tip = n_node - 1;
+                    let drop = (ratio - 1.0) * mass_kg;
+                    let r_tip = sim.origin.add(sim.rel_pos[tip]);
+                    let v_t = sim.vel[tip];
+                    p_drop = drop * (0.5 * v_t.dot(v_t) - MU / r_tip.norm());
+                }
                 waiting_release = true;
                 since_capture = 0;
                 cyc_hub_max = 0.0;
@@ -3978,10 +4156,72 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         } else {
             since_capture += 1;
             if align > 0.999 && since_capture >= CAMPAIGN_REL_GUARD {
+                // 释放的载荷带走的是**释放前**末端的速度（dv = 0）
+                let tipn = n_node - 1;
+                let r_t = sim.origin.add(sim.rel_pos[tipn]);
+                let v_t = sim.vel[tipn];
+                let p_out = mass_kg * (0.5 * v_t.dot(v_t) - MU / r_t.norm());
                 let m_actual = sim.release_payload(mass_kg, Vec3::default());
                 sim.compute_accelerations();
                 if m_actual < mass_kg {
                     clamped += 1;
+                }
+                // ---- 四桶账（只有交换模式才记）
+                if ratio > 0.0 {
+                    let after = exch_snap(&sim);
+                    let a_ref = after.a;
+                    let m_tot = after.m_tot;
+                    let de_orb = after.e_orb - snap_before.e_orb;
+                    let de_spin = after.e_spin - snap_before.e_spin;
+                    let de_def = (after.e_sys - after.e_orb - after.e_spin)
+                        - (snap_before.e_sys - snap_before.e_orb - snap_before.e_spin);
+                    let de_ext = (p_out + p_drop) - p_in;
+                    let mut c = ExchCycle {
+                        da_total: da_from_energy(a_ref, m_tot, de_orb),
+                        da_measured: (after.a - snap_before.a) / 1000.0,
+                        h_dir_before: snap_before.h_dir_deg,
+                        h_dir_after: after.h_dir_deg,
+                        da_momentum: -da_from_energy(a_ref, m_tot, de_ext),
+                        da_spin: -da_from_energy(a_ref, m_tot, de_spin),
+                        da_thermal: -da_from_energy(a_ref, m_tot, e_diss),
+                        da_cmass: 0.0,
+                        da_def_check: -da_from_energy(a_ref, m_tot, de_def),
+                        d_cmoff: after.cm_off - snap_before.cm_off,
+                        d_omega: after.omega - snap_before.omega,
+                        d_h: after.h_mag - snap_before.h_mag,
+                        h_before: snap_before.h_mag,
+                        h_after: after.h_mag,
+                        omega_before: snap_before.omega,
+                        omega_after: after.omega,
+                        inertia: snap_before.inertia,
+                        cm_off_before: snap_before.cm_off,
+                        cm_off_after: after.cm_off,
+                        dv_rel: dv_rel_now,
+                        k: cycles.len() as f64 + 1.0,
+                        r_before: snap_before.r,
+                        r_after: after.r,
+                        v_before: snap_before.v,
+                        v_after: after.v,
+                    };
+                    c.da_cmass = c.da_total - (c.da_momentum + c.da_spin + c.da_thermal);
+                    if campaign_debug() {
+                        eprintln!(
+                            "EXCH cycle={:.0} mass={:.0} dv_rel={:.1} | da_total={:+.4} (measured {:+.4}) \
+                             mom={:+.4} spin={:+.4} therm={:+.4} cmass={:+.4} def={:+.4} km",
+                            c.k, mass_kg, c.dv_rel, c.da_total, c.da_measured, c.da_momentum,
+                            c.da_spin, c.da_thermal, c.da_cmass, c.da_def_check
+                        );
+                        eprintln!(
+                            "EXCH   |h| {:.6e} -> {:.6e} (Δ {:+.3e}, 方向 {:.3}° -> {:.3}°) | \
+                             omega {:.8} -> {:.8} (Δ {:+.3e}) | I {:.4e} | cm_off {:.1} -> {:.1} m (Δ {:+.1}) | \
+                             r {:.1}->{:.1} km v {:.1}->{:.1} m/s",
+                            c.h_before, c.h_after, c.d_h, c.h_dir_before, c.h_dir_after,
+                            c.omega_before, c.omega_after, c.d_omega, c.inertia,
+                            c.cm_off_before, c.cm_off_after, c.d_cmoff,
+                            c.r_before / 1e3, c.r_after / 1e3, c.v_before, c.v_after
+                        );
+                    }
+                    led.add(&c);
                 }
                 // 抛载**之后**的质心状态才是这一圈的终点（抛载本身也要记进 Δv 账）
                 let (cmp, vcm, _, _) = sim.diagnostics();
@@ -4145,6 +4385,11 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         dv_mean,
         elapsed_s,
         clamped,
+        exch: if ratio > 0.0 && led.cycles > 0.0 {
+            Some(led)
+        } else {
+            None
+        },
     }
 }
 
@@ -4230,6 +4475,55 @@ fn run_campaign_mode() {
         );
     }
     println!();
+
+    // ---- 交换账：逐档四桶分解（只有 --campaign-exchange > 0 才有）
+    if cases.iter().any(|c| c.exch.is_some()) {
+        println!(
+            "交换账（{:.0} kg/圈 的动量记账拆成四桶；单位 km/圈，负 = 轨道掉）：",
+            cases.first().map(|c| c.mass_kg).unwrap_or(0.0)
+        );
+        println!(
+            "{:>8} | {:>4} | {:>8} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>9} | {:>10} | {:>10} | {:>9}",
+            "质量kg", "圈数", "Δv_rel", "Δa实测", "Δa总(E)", "动量桶", "自转桶", "热耗桶",
+            "CM偏移m", "残差桶", "形变核对", "|Δω|"
+        );
+        for c in cases.iter() {
+            if let Some(e) = c.exch.as_ref() {
+                println!(
+                    "{:>8.0} | {:>4.0} | {:>8.1} | {:>+10.4} | {:>+10.4} | {:>+10.4} | {:>+10.4} | {:>+10.4} | {:>+9.1} | {:>+10.4} | {:>+10.4} | {:>9.2e}",
+                    c.mass_kg,
+                    e.cycles,
+                    e.m(e.dv_rel),
+                    e.m(e.da_measured),
+                    e.m(e.da_total),
+                    e.m(e.da_momentum),
+                    e.m(e.da_spin),
+                    e.m(e.da_thermal),
+                    e.m(e.d_cmoff),
+                    e.m(e.da_cmass),
+                    e.m(e.da_def),
+                    e.m(e.d_omega).abs()
+                );
+                println!(
+                    "         |h| {:.5e} → {:.5e}（方向 {:.3}° → {:.3}°）, ω {:.8} → {:.8}, I {:.4e}",
+                    e.m(e.h_before),
+                    e.m(e.h_after),
+                    e.m(e.h_dir_before),
+                    e.m(e.h_dir_after),
+                    e.m(e.omega_before),
+                    e.m(e.omega_after),
+                    e.m(e.inertia)
+                );
+            }
+        }
+        println!(
+            "说明: Δa总 = 2a²ΔE_orb/(μM)（与实测 Δa 只差线性化 O(Δa/a)）；动量桶 = −2a²ΔE_ext/(μM)，\
+             ΔE_ext = 载荷带走 − 载荷带来；自转桶 = −2a²ΔE_spin/(μM)，E_spin = h_rel²/(2I)；\
+             热耗桶 = −2a²·½m_red·v_rel²/(μM)；残差桶 = 总 − 前三个；形变核对 = −2a²ΔE_def/(μM)，\
+             ΔE_def = Δ(E_sys − E_orb − E_spin)。"
+        );
+        println!();
+    }
 
     // ---- 结论行：最大的存活载荷 + 它的下一档为什么会死（那就是边界）
     let mut best: Option<&CampaignCase> = None;

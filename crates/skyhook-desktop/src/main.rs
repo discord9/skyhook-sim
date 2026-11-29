@@ -24,6 +24,8 @@ const LONG_CAP_T: f64 = 25_000.0;
 const NODES: usize = 11;
 const SEGS: usize = 10;
 const HISTORY: usize = 240;
+/// 运营 a–t 累计曲线的点数上限（超了就抽稀一半，保留全程）
+const A_HIST_MAX: usize = 4000;
 
 /// Phase B（RFC-0002 §3）的法向速度冲量：末端 +1 m/s、主站按质量比反向（零净动量）。
 const OOP_KICK_VZ: f64 = 1.0;
@@ -116,6 +118,12 @@ struct Snap {
     origin: Vec3,
     ten: [f64; SEGS],
     tip_mass: f64,
+}
+
+/// 质心轨道的半长轴 (m)：`a = 1 / (2/r − v²/μ)`。`--campaign-duty` 的复原判据就是它。
+fn sma_of(cm: Vec3, cmv: Vec3) -> f64 {
+    let r = cm.norm();
+    1.0 / (2.0 / r - cmv.dot(cmv) / MU)
 }
 
 /// 迭代 radix-2 Cooley–Tukey（就地）。没有依赖，4096 点只要 ~50k 次运算。
@@ -283,11 +291,32 @@ struct Load {
     seq: bool,
     /// 作业周期：每 N 圈做一次
     seq_n: u32,
+    /// 运营节拍（等补能恢复）：节奏由"质心半长轴复原要多久"决定，= CLI 的 `--campaign-duty`。
+    /// 与 `seq` 互斥（打开一个就关掉另一个）。
+    duty: bool,
+    /// 复原带宽 (km)：半长轴回到 目标 − 带宽 以内才允许抓下一件
+    duty_band_km: f64,
+    /// 最长等待 (s)：等这么久还没复原 ⇒ 记一次「复原超时」，下一个窗口照抓
+    duty_wait_s: f64,
+    /// 主站电推限幅 (N)：CLI 的 `--thrust`，默认 500
+    thrust_n: f64,
 }
 
 impl Default for Load {
     fn default() -> Self {
-        Self { mass: 2000.0, dz: 0.0, rel_mass: 5000.0, auto: true, initial: false, seq: false, seq_n: 1 }
+        Self {
+            mass: 2000.0,
+            dz: 0.0,
+            rel_mass: 5000.0,
+            auto: true,
+            initial: false,
+            seq: false,
+            seq_n: 1,
+            duty: false,
+            duty_band_km: 1.0,
+            duty_wait_s: 20_000.0,
+            thrust_n: 500.0,
+        }
     }
 }
 
@@ -332,6 +361,23 @@ struct Sim {
     cm_count: usize,
     /// 本次运行里所有节点的 max|v|（米/秒）：数值失稳的直接判据
     max_v_node: f64,
+    /// 运营节拍状态机：0 = 等捕获窗口，1 = 等抛载窗口，2 = 等复原
+    duty_state: u8,
+    /// 下一次允许捕获的时刻（复原后立刻放行，所以通常就是"当下"）
+    duty_next_capture_t: f64,
+    /// 本件抛载的时刻：复原计时从它开始
+    duty_release_t: f64,
+    /// 捕获之后过了多少步（抛载要等 >= 1000 步 = 10 s，与 CLI 的 REL_GUARD 一致）
+    duty_since_capture: usize,
+    /// 目标质心半长轴 (m)：本场景 t = 0 的值（= 初始 520 km 圆轨道）
+    duty_a_target: f64,
+    /// 每次**捕获**的时刻（算节拍）/ 每次复原等了多久 / 已经抛出去的件数
+    duty_captures: Vec<f64>,
+    duty_waits: Vec<f64>,
+    duty_delivered: usize,
+    /// 当前这次复原是否已超时 / 累计超时次数
+    duty_timeout: bool,
+    duty_timeouts: usize,
 }
 
 impl Sim {
@@ -342,13 +388,14 @@ impl Sim {
         let cfg = SkyhookConfig::default();
         let seg = cfg.total_len / cfg.n_segments as f64;
         let sk = Skyhook::new(&cfg);
-        let (cm0, _, _, _) = sk.diagnostics();
+        let (cm0, vcm0, _, _) = sk.diagnostics();
         let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg);
         ctrl.enable_spinal = !bare;
         ctrl.enable_cerebellum = !bare;
         ctrl.enable_brain = !bare;
         ctrl.t_nom = sk.t_nominal;
         ctrl.l0_ref = sk.rest_len[0];
+        ctrl.max_hub_thrust = load.thrust_n; // CLI 的 `--thrust`，默认 500 N
         let mut sim = Self {
             sk,
             ctrl,
@@ -376,6 +423,16 @@ impl Sim {
             cm_head: 0,
             cm_count: 0,
             max_v_node: 0.0,
+            duty_state: 0,
+            duty_next_capture_t: 0.0,
+            duty_release_t: 0.0,
+            duty_since_capture: 0,
+            duty_a_target: sma_of(cm0, vcm0),
+            duty_captures: Vec::new(),
+            duty_waits: Vec::new(),
+            duty_delivered: 0,
+            duty_timeout: false,
+            duty_timeouts: 0,
         };
         // `--oop` 或 `--bare` 都注入 Phase B 的零净动量法向冲量（bare 就是 Phase B 的完整配置）
         if oop || bare {
@@ -462,6 +519,81 @@ impl Sim {
                     "作业: 第 {} 圈抛载 t = {:.1} s · 质心高度 {:.1} km · max|z| = {:.1} m",
                     self.seq_rot, self.t, (cm.norm() - R_EARTH) / 1e3, self.max_abs_z
                 );
+            }
+        }
+
+        // ---- 运营节拍（CLI `--campaign-duty` 的桌面版）：抓 → 抛 → **等质心半长轴复原** → 再抓。
+        // 节奏由"复原要多久"决定，而不是由自转周期决定；等超过 `最长等待` 就记一次「复原超时」
+        // （增推跟不上），下一个窗口照抓 —— 这样界面永远能看见节拍，而不是卡死。
+        if self.load.duty {
+            match self.duty_state {
+                0 => {
+                    // 等 tip-down 捕获窗口（阈值与 CLI 的 -0.999 一致）
+                    if self.t >= self.duty_next_capture_t && self.sk.tip_radial_alignment() < -0.999 {
+                        let m = self.load.mass;
+                        if m > 0.0 {
+                            self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
+                            self.captured = true;
+                            self.payload += m;
+                            self.duty_captures.push(self.t);
+                            self.duty_since_capture = 0;
+                            self.duty_state = 1;
+                            let (cm, _, _, _) = self.sk.diagnostics();
+                            println!(
+                                "运营: 第 {} 件捕获 t = {:.1} s · 质心高度 {:.1} km",
+                                self.duty_captures.len(),
+                                self.t,
+                                (cm.norm() - R_EARTH) / 1e3
+                            );
+                        }
+                    }
+                }
+                1 => {
+                    // 等 tip-up 抛载窗口（至少 10 s，抑制同一次穿越的抖动 = CLI 的 REL_GUARD）
+                    self.duty_since_capture += 1;
+                    if self.sk.tip_radial_alignment() > 0.999 && self.duty_since_capture >= 1_000 {
+                        let m = self.load.mass.min(self.sk.mass[NODES - 1] - 1.0);
+                        self.sk.release_payload(m, Vec3::default());
+                        self.released = true;
+                        self.payload = (self.payload - m).max(0.0);
+                        self.duty_delivered += 1;
+                        self.duty_release_t = self.t;
+                        self.duty_state = 2;
+                        let (cm, _, _, _) = self.sk.diagnostics();
+                        println!(
+                            "运营: 第 {} 件抛载 t = {:.1} s · 质心高度 {:.1} km",
+                            self.duty_delivered,
+                            self.t,
+                            (cm.norm() - R_EARTH) / 1e3
+                        );
+                    }
+                }
+                _ => {
+                    // 等复原：每 1 s 看一次（= CLI 的 100 步），半长轴回到 目标−带宽 就放行
+                    if self.steps % FFT_EVERY == 0 {
+                        let (cm, cmv, _, _) = self.sk.diagnostics();
+                        let a = sma_of(cm, cmv);
+                        let band = self.load.duty_band_km * 1e3;
+                        if a >= self.duty_a_target - band {
+                            self.duty_waits.push(self.t - self.duty_release_t);
+                            self.duty_timeout = false;
+                            self.duty_state = 0;
+                            self.duty_next_capture_t = self.t;
+                        } else if self.t - self.duty_release_t > self.load.duty_wait_s {
+                            self.duty_waits.push(self.t - self.duty_release_t);
+                            self.duty_timeout = true;
+                            self.duty_timeouts += 1;
+                            self.duty_state = 0;
+                            self.duty_next_capture_t = self.t;
+                            println!(
+                                "运营: 复原超时 t = {:.1} s（等了 {:.0} s，Δa 还差 {:.1} km）",
+                                self.t,
+                                self.t - self.duty_release_t,
+                                (self.duty_a_target - a) / 1e3
+                            );
+                        }
+                    }
+                }
             }
         }
         if self.captured {
@@ -761,8 +893,12 @@ struct App {
     p_l0: bool,
     p_e: bool,
     p_spec: bool,
+    /// 第 5 块面板：运营半长轴（累计 a–t 曲线，默认关，从「视图」打开）
+    p_a: bool,
+    /// 运营 a–t 曲线的累计历史 (t, a_alt km)：整段运行都留着（超长时抽稀一半）
+    a_hist: Vec<(f64, f64)>,
     /// 四个面板是否已经放过默认位置（只放一次，之后交给 egui/用户）
-    placed: [bool; 4],
+    placed: [bool; 5],
     /// 上一帧的屏幕尺寸：尺寸一变就重新摆一次面板
     last_screen: egui::Vec2,
     /// 三视口占的那块矩形（点）：示波器窗口默认平铺在它下面的空档里
@@ -770,15 +906,15 @@ struct App {
     /// 底部面板要占的高度（点）：三视口按它让位
     reserved_bottom: f32,
     /// 每块面板当前的位置（拖拽会改它；重摆会覆盖它）
-    panel_pos: [Option<egui::Pos2>; 4],
+    panel_pos: [Option<egui::Pos2>; 5],
     /// 控制栏「负载」组的当前值（重置回到默认）
     load: Load,
     /// `--until <s>`：跑到该仿真时刻就停（默认 None = 各模式自己的结束条件）
     until: Option<f64>,
     /// 上一帧各面板是否可见（用于"从关闭变打开 ⇒ 回默认格子"）
-    prev_show: [bool; 4],
+    prev_show: [bool; 5],
     /// 上一帧各面板的实际矩形（自检/调试用）
-    last_rects: [egui::Rect; 4],
+    last_rects: [egui::Rect; 5],
     /// 启动/重置后的"稳定期"帧数：这期间每帧都重新摆面板，窗口尺寸settle后交给用户
     settle: u32,
     /// 本次重摆是否已经清过 egui 的窗口记忆
@@ -794,8 +930,9 @@ impl App {
         let mask = cc
             .storage
             .and_then(|st| st.get_string(SHOW_KEY))
-            .unwrap_or_else(|| "1111".to_string());
-        let bit = |i: usize| mask.as_bytes().get(i).map(|b| *b == b'1').unwrap_or(true);
+            .unwrap_or_else(|| "11110".to_string());
+        // 老版本存的是 4 位掩码：第 5 块（运营 a）没有记录时按"关"处理，其余按"开"
+        let bit = |i: usize| mask.as_bytes().get(i).map(|b| *b == b'1').unwrap_or(i < 4);
         Self {
             sim: Sim::new(mode, oop, bare, load),
             paused: false,
@@ -815,19 +952,54 @@ impl App {
             p_l0: bit(1),
             p_e: bit(2),
             p_spec: bit(3),
-            placed: [true; 4],
+            p_a: bit(4),
+            a_hist: Vec::new(),
+            placed: [true; 5],
             last_screen: egui::Vec2::ZERO,
             view_area: egui::Rect::NOTHING,
             reserved_bottom: 0.0,
-            panel_pos: [None; 4],
+            panel_pos: [None; 5],
             load,
             until: None,
-            prev_show: [true; 4],
-            last_rects: [egui::Rect::NOTHING; 4],
+            prev_show: [true; 5],
+            last_rects: [egui::Rect::NOTHING; 5],
             settle: 150,
             areas_reset: false,
             bar_w: [0.0; 2],
         }
+    }
+
+    /// 运营节拍的一行读数（只在运营模式显示）：件数 / 节拍 / 吞吐 / 状态 / 当前 Δa。
+    /// 节拍 = 两次**捕获**的平均间隔（只有 >= 2 件才有定义）；吞吐 ton/天 = 载荷 × 86400 / 节拍。
+    fn duty_line(&self, s: &Snap) -> String {
+        let n = self.sim.duty_captures.len();
+        let cadence = if n >= 2 {
+            (self.sim.duty_captures[n - 1] - self.sim.duty_captures[0]) / (n - 1) as f64
+        } else {
+            0.0
+        };
+        let t_day = if cadence > 0.0 {
+            self.load.mass * 86400.0 / cadence / 1000.0
+        } else {
+            0.0
+        };
+        let status = match self.sim.duty_state {
+            1 => "投送中",
+            2 if self.sim.duty_timeout => "复原超时",
+            2 => "恢复中",
+            _ => "等待窗口",
+        };
+        let target_km = (self.sim.duty_a_target - R_EARTH) / 1e3;
+        format!(
+            "运营：第 {:2} 件 · 节拍 {:6.1} s · {:5.2} t/天 · 状态 {} · 当前 Δa = {:+.2} km（目标 {:.1} km，带宽 ±{:.1} km）",
+            self.sim.duty_delivered,
+            cadence,
+            t_day,
+            status,
+            s.a_alt - target_km,
+            target_km,
+            self.load.duty_band_km,
+        )
     }
 
     fn advance(&mut self, steps: usize) {
@@ -854,6 +1026,12 @@ impl App {
         self.hist.push((s.t, s.t_hub / 1e3, s.l0, s.ecc));
         if self.hist.len() > HISTORY {
             self.hist.remove(0);
+        }
+        // 运营 a–t：这是**累计**曲线（整个战役都留着），所以不用 HISTORY 那个 240 点环；
+        // 超过 A_HIST_MAX 点就抽稀一半 —— 时间轴按真实 t 画，抽稀后的不等间隔也没关系。
+        self.a_hist.push((s.t, s.a_alt));
+        if self.a_hist.len() > A_HIST_MAX {
+            self.a_hist = self.a_hist.iter().step_by(2).cloned().collect();
         }
     }
 
@@ -917,20 +1095,53 @@ impl App {
             ui.checkbox(&mut self.load.auto, "自动捕获")
                 .on_hover_text("到 t = 209.4 s 自动捕获一次（--bare 预设会关掉它，之后可以再打开）");
             let seq_box = ui.checkbox(&mut self.load.seq, "周期作业（捕获 → 抛载）")
-                .on_hover_text("按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。");
+                .on_hover_text("按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。\n与「运营节拍」互斥：打开它会关掉运营节拍。");
             ui.add(egui::DragValue::new(&mut self.load.seq_n).speed(0.1).range(1..=10)
                 .prefix("每 ").suffix(" 圈"));
             if seq_box.changed() {
+                if self.load.seq {
+                    self.load.duty = false; // 两个作业模式互斥
+                }
                 self.sim.load = self.load;
                 self.hist.clear();
             } else {
                 self.sim.load.seq = self.load.seq;
                 self.sim.load.seq_n = self.load.seq_n;
             }
+            // 运营节拍（等补能恢复）：节奏由"质心半长轴复原要多久"决定（= CLI 的 --campaign-duty）
+            let duty_box = ui.checkbox(&mut self.load.duty, "运营节拍（等补能恢复）")
+                .on_hover_text("抓一件 → 抛出去 → **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续增推）→ 再抓下一件。\n节奏因此由复原速度决定，而不是由自转周期决定；等超过「最长等待」记一次「复原超时」。\n与「周期作业」互斥：打开它会关掉周期作业。");
+            if duty_box.changed() {
+                if self.load.duty {
+                    self.load.seq = false; // 两个作业模式互斥
+                    self.load.auto = false;
+                }
+                self.sim.load = self.load;
+                self.sim.duty_captures.clear();
+                self.sim.duty_waits.clear();
+                self.sim.duty_delivered = 0;
+                self.sim.duty_timeouts = 0;
+                self.sim.duty_timeout = false;
+                self.sim.duty_state = 0;
+                self.sim.duty_next_capture_t = self.sim.t;
+                self.hist.clear();
+            }
+            if self.load.duty {
+                ui.add(egui::DragValue::new(&mut self.load.duty_band_km).speed(0.1).range(0.2..=20.0)
+                    .prefix("收敛带 ").suffix(" km"))
+                    .on_hover_text("半长轴回到 目标 − 收敛带 以内才允许抓下一件。小 = 恢复得更彻底、节拍更慢。");
+                ui.add(egui::DragValue::new(&mut self.load.duty_wait_s).speed(100.0).range(100.0..=100_000.0)
+                    .prefix("最长等待 ").suffix(" s"))
+                    .on_hover_text("等这么久还没复原 ⇒ 记一次「复原超时」（增推跟不上），下一个捕获窗口照抓。");
+                self.sim.load.duty_band_km = self.load.duty_band_km;
+                self.sim.load.duty_wait_s = self.load.duty_wait_s;
+            }
+            self.sim.load.duty = self.load.duty;
             // 其余字段每帧同步（drag 是就地改的）
             self.sim.load.mass = self.load.mass;
             self.sim.load.dz = self.load.dz;
             self.sim.load.rel_mass = self.load.rel_mass;
+            self.sim.load.thrust_n = self.load.thrust_n;
             self.sim.load.auto = self.load.auto;
             self.sim.auto_capture = self.load.auto;
             if ui.checkbox(&mut self.load.initial, "初始带载").changed() {
@@ -964,12 +1175,14 @@ impl App {
                 ui.checkbox(&mut self.p_l0, "L0（绞盘原长）");
                 ui.checkbox(&mut self.p_e, "e（偏心率）");
                 ui.checkbox(&mut self.p_spec, "频谱（flex_rms）");
+                ui.checkbox(&mut self.p_a, "运营半长轴 a（累计 a–t）");
             });
             if ui.button("全部打开").clicked() {
                 self.p_t_hub = true;
                 self.p_l0 = true;
                 self.p_e = true;
                 self.p_spec = true;
+                self.p_a = true;
             }
             if ui.button("重置布局").on_hover_text("打开全部面板并回到默认平铺（找不到窗口时的逃生口）").clicked() {
                 // 打开全部 + 强制回到默认平铺（找不到窗口时的逃生口）
@@ -977,7 +1190,8 @@ impl App {
                 self.p_l0 = true;
                 self.p_e = true;
                 self.p_spec = true;
-                self.placed = [true; 4];
+                self.p_a = true;
+                self.placed = [true; 5];
                 self.settle = 150;
                 self.areas_reset = false;
             }
@@ -1023,6 +1237,13 @@ impl App {
             ))
             .monospace(),
         );
+        if self.load.duty {
+            ui.label(
+                egui::RichText::new(self.duty_line(&snap))
+                    .monospace()
+                    .color(egui::Color32::from_rgb(150, 220, 190)),
+            );
+        }
         ui.add_space(4.0);
 
         // 三视口 + 示波器：直接按像素算矩形，不走 Frame::group（它的边距会把第三块挤出窗口）
@@ -1122,11 +1343,12 @@ impl App {
                 relayout = true;
             }
         }
-        let panels: [(&str, bool); 4] = [
+        let panels: [(&str, bool); 5] = [
             ("T_hub（主站张力）", self.p_t_hub),
             ("L0（绞盘原长）", self.p_l0),
             ("e（偏心率）", self.p_e),
             ("频谱（flex_rms）", self.p_spec),
+            ("运营 a（半长轴）", self.p_a),
         ];
         // 顺序流式摆放：每个面板放到"上一块的右边缘 + gap"，放不下就换行。
         // 位置用上一帧的实测矩形推进 ⇒ 结构上不可能重叠，也永远在窗口内。
@@ -1180,7 +1402,8 @@ impl App {
                     0 => self.p_t_hub = false,
                     1 => self.p_l0 = false,
                     2 => self.p_e = false,
-                    _ => self.p_spec = false,
+                    3 => self.p_spec = false,
+                    _ => self.p_a = false,
                 }
             }
             if drag != egui::Vec2::ZERO {
@@ -1196,7 +1419,8 @@ impl App {
                 0 => self.p_t_hub = open,
                 1 => self.p_l0 = open,
                 2 => self.p_e = open,
-                _ => self.p_spec = open,
+                3 => self.p_spec = open,
+                _ => self.p_a = open,
             }
             self.prev_show[k] = *shown;
             if let Some(ir) = r {
@@ -1846,7 +2070,8 @@ impl App {
         }
         let color = [egui::Color32::from_rgb(255, 170, 60),
                      egui::Color32::from_rgb(90, 210, 130),
-                     egui::Color32::from_rgb(120, 170, 255)][idx];
+                     egui::Color32::from_rgb(120, 170, 255),
+                     egui::Color32::from_rgb(150, 220, 190)][idx];
         // ---- 表头只有一行：左 = 名字，右 = 当前值（量程、参考值、读法都进 tooltip）
         let top = rect.top();
         let (name, cur, note) = match idx {
@@ -1866,10 +2091,17 @@ impl App {
                     s.l0_ref
                 ),
             ),
-            _ => (
+            2 => (
                 "e",
                 s.ecc,
                 "质心偏心率 · 0 = 圆轨道；捕获/抛载各是一次冲量，会把它顶上去，大脑用 −k_e·e·r̂ 压回 0"
+                    .to_string(),
+            ),
+            _ => (
+                "a (km)",
+                s.a_alt,
+                "运营节拍下的质心半长轴（累计曲线）：每次捕获把它打下去，主站电推再把它推回来；\n\
+                 锯齿的每一格 = 一件载荷，格宽 = 节拍（由复原速度决定）"
                     .to_string(),
             ),
         };
@@ -1877,7 +2109,8 @@ impl App {
             match idx {
                 0 => format!("{cur:.1}"),
                 1 => format!("{cur:.2}"),
-                _ => format!("{cur:.5}"),
+                2 => format!("{cur:.5}"),
+                _ => format!("{cur:.2}"),
             }
         } else {
             "—".to_string()
@@ -1886,7 +2119,17 @@ impl App {
                egui::FontId::monospace(10.0), egui::Color32::from_rgb(160, 180, 205));
         p.text(egui::pos2(rect.right() - 8.0, top + 2.0), egui::Align2::RIGHT_TOP, cur_txt,
                egui::FontId::monospace(10.0), color);
-        if self.hist.len() < 2 {
+        // 数据源：(x 键, 值)。idx 4 = 运营半长轴，横轴是**仿真时间**，取 App 自己的累计历史；
+        // 其余三条是最近 240 帧的环（x 也是帧上的仿真时间）。
+        let series: Vec<(f64, f64)> = if idx == 4 {
+            self.a_hist.clone()
+        } else {
+            self.hist
+                .iter()
+                .map(|r| (r.0, match idx { 0 => r.1, 1 => r.2, _ => r.3 }))
+                .collect()
+        };
+        if series.len() < 2 {
             p.text(rect.center(), egui::Align2::CENTER_CENTER, "等待采样…",
                    egui::FontId::monospace(11.0), egui::Color32::from_rgb(120, 140, 170));
             let _ = resp.on_hover_text(note);
@@ -1894,12 +2137,7 @@ impl App {
         }
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        for r in &self.hist {
-            let v = match idx {
-                0 => r.1,
-                1 => r.2,
-                _ => r.3,
-            };
+        for &(_, v) in &series {
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -1907,7 +2145,9 @@ impl App {
             let _ = resp.on_hover_text(note);
             return;
         }
-        let n = self.hist.len();
+        let n = series.len();
+        let (xs, xe) = (series[0].0, series[n - 1].0);
+        let xspan = (xe - xs).max(1e-9);
         // 表头 16 px + 页脚 13 px，剩下全是曲线（面板是图，不是报告）
         const GUTTER: f32 = 46.0;
         let plot_l = rect.left() + GUTTER;
@@ -1941,19 +2181,11 @@ impl App {
             );
             xm += 5.0;
         }
-        let pts: Vec<egui::Pos2> = self
-            .hist
+        let pts: Vec<egui::Pos2> = series
             .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let v = match idx {
-                    0 => r.1,
-                    1 => r.2,
-                    _ => r.3,
-                };
-                let x = plot_l + (plot_r - plot_l) * (i as f32 / (n - 1) as f32);
-                let y = y_of(v);
-                egui::pos2(x, y)
+            .map(|&(k, v)| {
+                let x = plot_l + (plot_r - plot_l) * (((k - xs) / xspan) as f32);
+                egui::pos2(x, y_of(v))
             })
             .collect();
         // 参考虚线：T_hub 对 t_nom、L0 对 l0_ref。超范围就贴到边上（灰色），绝不静默丢掉。
@@ -1994,8 +2226,10 @@ impl App {
         }
         p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
         // 横轴就是历史环里那些样本的**仿真时间**（不是墙钟）
-        let (t0, t1) = (self.hist[0].0, self.hist[n - 1].0);
-        let foot = if rect.width() < 560.0 {
+        let (t0, t1) = (xs, xe);
+        let foot = if idx == 4 {
+            format!("t = {t0:.0} … {t1:.0} s（{n} 点，累计）")
+        } else if rect.width() < 560.0 {
             format!("t = {t0:.0} … {t1:.0} s（最近 {n} 帧）")
         } else {
             format!("独立自动量程 · t = {t0:.1} … {t1:.1} s（最近 {n} 帧，仿真时间）")
@@ -2138,7 +2372,7 @@ impl App {
 impl eframe::App for App {
     /// 只存四个面板开关（窗口位置/大小由 egui 自己的 memory 持久化）
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let mask: String = [self.p_t_hub, self.p_l0, self.p_e, self.p_spec]
+        let mask: String = [self.p_t_hub, self.p_l0, self.p_e, self.p_spec, self.p_a]
             .iter()
             .map(|b| if *b { '1' } else { '0' })
             .collect();
@@ -2252,10 +2486,38 @@ fn main() -> eframe::Result<()> {
             load.dz = v.clamp(-10.0, 10.0);
         }
     }
+    // `--mass <kg>`：只设捕获质量（不像 --load 那样在 t = 0 就把载荷挂上去）
+    if let Some(i) = args.iter().position(|a| a == "--mass") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.mass = v.clamp(0.0, 5000.0);
+        }
+    }
     if let Some(i) = args.iter().position(|a| a == "--seq") {
         load.seq = true;
+        load.duty = false; // 与运营节拍互斥
         load.seq_n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 10);
         load.auto = false;
+    }
+    // `--duty`：运营节拍（等补能恢复）= CLI 的 `--campaign-duty`。与 `--seq` 互斥。
+    if args.iter().any(|a| a == "--duty") {
+        load.duty = true;
+        load.seq = false;
+        load.auto = false;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--band") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.duty_band_km = v.clamp(0.2, 20.0);
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--max-wait") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.duty_wait_s = v.max(1.0);
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--thrust") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.thrust_n = v.clamp(1.0, 1.0e5);
+        }
     }
     // `--until <s>`：跑到指定仿真时刻就停（headless 对比用）
     let until = args
@@ -2305,14 +2567,14 @@ fn main() -> eframe::Result<()> {
             });
         }
         if std::env::var("PANELRECTS").is_ok() {
-            for k in 0..4 {
+            for k in 0..5 {
                 let r = app.last_rects[k];
                 println!("TEMP rect[{k}] = [{:.0},{:.0}]-[{:.0},{:.0}]  h = {:.0}  plot ≈ {:.0}",
                          r.min.x, r.min.y, r.max.x, r.max.y, r.height(), r.height() - 26.0 - 20.0);
             }
             let mut bad = 0;
-            for i in 0..4 {
-                for j in (i + 1)..4 {
+            for i in 0..5 {
+                for j in (i + 1)..5 {
                     if app.last_rects[i].intersects(app.last_rects[j]) {
                         bad += 1;
                     }
@@ -2369,6 +2631,36 @@ fn main() -> eframe::Result<()> {
             app.sim.spec.peaks_out[1].0,
             app.sim.spec.amp_out,
         );
+        // 运营节拍：抛了几件、节拍多少、吞吐多少 —— 与 CLI `--campaign-duty` 同一套口径
+        if app.load.duty {
+            let n = app.sim.duty_captures.len();
+            let cadence = if n >= 2 {
+                (app.sim.duty_captures[n - 1] - app.sim.duty_captures[0]) / (n - 1) as f64
+            } else {
+                0.0
+            };
+            let t_day = if cadence > 0.0 {
+                app.load.mass * 86400.0 / cadence / 1000.0
+            } else {
+                0.0
+            };
+            let mean_wait = if app.sim.duty_waits.is_empty() {
+                0.0
+            } else {
+                app.sim.duty_waits.iter().sum::<f64>() / app.sim.duty_waits.len() as f64
+            };
+            println!(
+                "运营: 抛载 {} 件 · 平均节拍 {:.1} s · 吞吐 {:.2} t/天 · 平均复原等待 {:.0} s · 复原超时 {} 次 · 载荷 {:.0} kg · 推力 {:.0} N · 收敛带 ±{:.1} km",
+                app.sim.duty_delivered,
+                cadence,
+                t_day,
+                mean_wait,
+                app.sim.duty_timeouts,
+                app.load.mass,
+                app.load.thrust_n,
+                app.load.duty_band_km
+            );
+        }
         if let Some(reason) = app.sim.fault.clone() {
             println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
             // 判词 + 最近 60 s 的质心轨迹：分得清"质心自己在掉"和"质心没事、某个节点炸了"
@@ -2449,15 +2741,17 @@ impl App {
             p_l0: true,
             p_e: true,
             p_spec: true,
-            placed: [true; 4],
+            p_a: false, // 第 5 块默认关：自检/截图默认版面不变
+            a_hist: Vec::new(),
+            placed: [true; 5],
             last_screen: egui::Vec2::ZERO,
             view_area: egui::Rect::NOTHING,
             reserved_bottom: 0.0,
-            panel_pos: [None; 4],
+            panel_pos: [None; 5],
             load,
             until: None,
-            prev_show: [true; 4],
-            last_rects: [egui::Rect::NOTHING; 4],
+            prev_show: [true; 5],
+            last_rects: [egui::Rect::NOTHING; 5],
             settle: 150,
             areas_reset: false,
             bar_w: [0.0; 2],
