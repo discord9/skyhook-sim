@@ -107,6 +107,8 @@ struct Snap {
     a_alt: f64,
     ecc: f64,
     tip_speed: f64,
+    /// 质心速度大小 (m/s)：恢复模型的 τ 需要它
+    v_cm: f64,
     captured: bool,
     released: bool,
     payload: f64,
@@ -395,6 +397,8 @@ struct Sim {
     duty_timeouts: usize,
     /// 每件载荷的 Δv (m/s/圈)：与 CLI 同一套记账 `½·v_cm·|Δa|/a`（捕获前 vs 抛载后）
     duty_dvs: Vec<f64>,
+    /// 自转角速度 ω (rad/s)：动量记账 `Δv = 2ω·L_tip·m/M` 用（取自 SkyhookConfig）
+    omega: f64,
     /// 本次捕获前的质心半长轴 / |v_cm|（Δv 记账用）
     duty_a_pre: f64,
     duty_v_pre: f64,
@@ -455,6 +459,7 @@ impl Sim {
             duty_timeout: false,
             duty_timeouts: 0,
             duty_dvs: Vec::new(),
+            omega: cfg.omega,
             duty_a_pre: 0.0,
             duty_v_pre: 0.0,
         };
@@ -872,6 +877,7 @@ impl Sim {
             a_alt: (a - R_EARTH) / 1000.0,
             ecc: e,
             tip_speed: self.sk.vel[NODES - 1].norm(),
+            v_cm: cmv.norm(),
             captured: self.captured,
             released: self.released,
             payload: self.payload,
@@ -1057,6 +1063,91 @@ impl App {
         self.areas_reset = false;
     }
 
+    /// 恢复时间常数 τ = μ·M / (2·a²·v·k_a)：一阶指数回落的时间常数。
+    /// k_a 直接读控制器（不在界面里硬编码），M / a / v 全部取当前状态。
+    fn recovery_tau(&self, a: f64, v: f64) -> f64 {
+        let m: f64 = self.sim.sk.mass.iter().sum();
+        let k_a = self.sim.ctrl.brain_k_a.max(1e-9);
+        MU * m / (2.0 * a * a * v * k_a)
+    }
+
+    /// 预计"从当前 Δa 回落到收敛带"还要多久（秒）。用同一条指数：t = τ·ln(Δa / band)。
+    fn recovery_eta(&self, s: &Snap) -> f64 {
+        let a = (s.a_alt + R_EARTH / 1e3) * 1e3;
+        let gap = (self.sim.duty_a_target - a).max(1.0);
+        let band = (self.load.duty_band_km * 1e3).max(1.0);
+        if gap <= band {
+            return 0.0;
+        }
+        self.recovery_tau(a, s.v_cm.max(1.0)) * (gap / band).ln()
+    }
+
+    /// 不可持续预警：用 campaign 的动量记账（Δv = 2ω·L_tip/M 每 kg）算出每圈掉多少 Δa，
+    /// 再用恢复模型估计"能不能在最长等待内补回来"。返回 None = 这套配置可持续。
+    ///
+    /// 记账全部从状态读：M = 系统总质量、L_tip = 质心到末端的距离、ω 取自 SkyhookConfig、
+    /// k_a 取自控制器 —— 没有一个是硬编码的。
+    fn duty_warning(&self, s: &Snap) -> Option<String> {
+        if !self.load.duty || self.load.mass <= 0.0 {
+            return None;
+        }
+        let mm: f64 = self.sim.sk.mass.iter().sum();
+        let (cm, cmv, _, _) = self.sim.sk.diagnostics();
+        // 质心到末端的**力臂**：末端的相对位置减掉质心相对主站的偏移（rel_pos 是相对主站的）。
+        // 这样它不随系绳姿态变（t = 0 时约 80 km，与 CLI 的记账同一个数）。
+        let cm_off = cm.sub(self.sim.sk.origin);
+        let l_tip = self.sim.sk.rel_pos[NODES - 1].sub(cm_off).norm().max(1.0);
+        let k_a = self.sim.ctrl.brain_k_a.max(1e-9);
+        // campaign 的动量记账：每 kg 每件 2ω·L_tip/M (m/s)
+        // 每 kg 每件的动量代价 = 2ω·L_tip/M（campaign 的记账）；入站把它按 r 抵掉一部分
+        let dv_cost = 2.0 * self.sim.omega * l_tip / mm;
+        let dv_in = if self.load.exchange > 0.0 {
+            self.sim.inbound_rel_vel().norm()
+        } else {
+            0.0
+        };
+        let dv = (dv_cost - self.load.exchange * dv_in / mm).abs() * self.load.mass;
+        // dv = (v/2)·Δa/a ⇒ Δa
+        let a_t = self.sim.duty_a_target;
+        let v_t = cmv.norm().max(1.0);
+        let da = (2.0 * a_t * dv / v_t).max(1.0);
+        // 恢复是从"掉完之后"的低轨道开始的：用 a_post / v_post 估 τ
+        let a_post = (a_t - da).max(R_EARTH * 0.5);
+        let v_post = (MU / a_post).sqrt();
+        let band = (self.load.duty_band_km * 1e3).max(1.0);
+        let t_rec = self.recovery_tau(a_post, v_post) * (da / band).ln();
+        let cap = self.load.duty_wait_s.max(1.0);
+        let mut lines: Vec<String> = Vec::new();
+        // r = 0（单向）：这个模式的"补能追得回来"依赖双向交换 —— 单独点名
+        if self.load.exchange <= 0.0 {
+            lines.push(format!(
+                "⚠ 单向（r=0）每圈掉 {:.1} km，靠补能追不回来；本模式建议 r≥2（模型估计恢复 {:.1} ks / 最长等待 {:.0} ks）",
+                da / 1e3,
+                t_rec / 1e3,
+                cap / 1e3
+            ));
+        }
+        // 载荷/推力/带宽本身撑不住：预计恢复超出最长等待
+        if t_rec > 0.97 * cap {
+            let tol = if t_rec > cap { ">" } else { "≈" };
+            lines.push(format!(
+                "⚠ 该载荷在 {:.0} N / k_a={:.3} 下不可持续：每圈掉 {:.1} km，预计恢复 {:.1} ks {} 最长等待 {:.0} ks（可用 --ka-schedule on 或减小载荷）",
+                self.load.thrust_n,
+                k_a,
+                da / 1e3,
+                t_rec / 1e3,
+                tol,
+                cap / 1e3
+            ));
+        }
+        let _ = s;
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
     /// 运营节拍的一行读数（只在运营模式显示）：件数 / 节拍 / 吞吐 / 状态 / 当前 Δa。
     /// 节拍 = 两次**捕获**的平均间隔（只有 >= 2 件才有定义）；吞吐 ton/天 = 载荷 × 86400 / 节拍。
     fn duty_line(&self, s: &Snap) -> String {
@@ -1071,13 +1162,24 @@ impl App {
         } else {
             0.0
         };
-        let status = match self.sim.duty_state {
-            1 => "投送中",
-            2 if self.sim.duty_timeout => "复原超时",
-            2 => "恢复中",
-            _ => "等待窗口",
-        };
         let target_km = (self.sim.duty_a_target - R_EARTH) / 1e3;
+        let band_km = self.load.duty_band_km;
+        let status = match self.sim.duty_state {
+            1 => "投送中".to_string(),
+            2 if self.sim.duty_timeout => "复原超时".to_string(),
+            2 => {
+                // 恢复中：给"还差多少 → 收敛带"和预计剩余时间（同一条指数，τ 从控制器常量算）
+                let gap = (target_km - s.a_alt).max(0.0);
+                let eta = self.recovery_eta(s);
+                let eta_txt = if eta > self.load.duty_wait_s {
+                    format!("> {:.0} ks，会超时", self.load.duty_wait_s / 1e3)
+                } else {
+                    format!("{:.1} ks", eta / 1e3)
+                };
+                format!("恢复中 {:.1}→{:.1} km（还剩约 {}）", gap, band_km, eta_txt)
+            }
+            _ => "等待窗口".to_string(),
+        };
         let dv_mean = if self.sim.duty_dvs.is_empty() {
             0.0
         } else {
@@ -1091,7 +1193,11 @@ impl App {
             t_day,
             status,
             s.a_alt - target_km,
-            ratio_label(self.load.exchange),
+            if self.load.exchange <= 0.0 {
+                "1:0（单向，不可持续）".to_string()
+            } else {
+                ratio_label(self.load.exchange)
+            },
             dv_mean,
         )
     }
@@ -1230,11 +1336,16 @@ impl App {
             }
             // 运营节拍（等补能恢复）：节奏由"质心半长轴复原要多久"决定（= CLI 的 --campaign-duty）
             let duty_box = ui.checkbox(&mut self.load.duty, "运营节拍")
-                .on_hover_text("运营节拍（等补能恢复）：抓一件 → 抛出去 → **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续增推）→ 再抓下一件。\n节奏因此由复原速度决定，而不是由自转周期决定；等超过「最长等待」记一次「复原超时」。\n与「周期作业」互斥：打开它会关掉周期作业。");
+                .on_hover_text("运营节拍（等补能恢复）· 默认 250 kg / r=2 / Δv入=自动（500 N 下可持续的那一档）：抓一件 → 抛出去 → **等**质心半长轴回到「目标 − 收敛带」以内（大脑层继续增推）→ 再抓下一件。\n节奏因此由复原速度决定，而不是由自转周期决定；等超过「最长等待」记一次「复原超时」。\n与「周期作业」互斥：打开它会关掉周期作业。");
             if duty_box.changed() {
                 if self.load.duty {
                     self.load.seq = false; // 两个作业模式互斥
                     self.load.auto = false;
+                    // 运营节拍自己的默认值（通用 负载 默认值不变）：
+                    //   250 kg = 500 N 下的可持续载荷；r = 2 = 动量中性附近；Δv入 = 自动（圆轨道推导）
+                    self.load.mass = 250.0;
+                    self.load.exchange = 2.0;
+                    self.load.inbound_dv = -1.0;
                 }
                 self.sim.load = self.load;
                 self.sim.duty_captures.clear();
@@ -1364,6 +1475,14 @@ impl App {
                     .monospace()
                     .color(egui::Color32::from_rgb(150, 220, 190)),
             );
+            // 不可持续预警：起飞前就把"这档载荷/这个 r 补不回来"讲清楚，但不拦着不让跑
+            if let Some(w) = self.duty_warning(&snap) {
+                ui.label(
+                    egui::RichText::new(w)
+                        .monospace()
+                        .color(egui::Color32::from_rgb(255, 180, 90)),
+                );
+            }
         }
         ui.add_space(4.0);
 
@@ -2635,6 +2754,14 @@ fn main() -> eframe::Result<()> {
         load.duty = true;
         load.seq = false;
         load.auto = false;
+        // 运营节拍自己的默认值（与界面一致）：250 kg / r=2 / Δv入=自动。
+        // 显式给了 --mass / --load / --exchange 就按给的来。
+        if !args.iter().any(|a| a == "--mass") && !args.iter().any(|a| a == "--load") {
+            load.mass = 250.0;
+        }
+        if !args.iter().any(|a| a == "--exchange") {
+            load.exchange = 2.0;
+        }
     }
     if let Some(i) = args.iter().position(|a| a == "--band") {
         if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
@@ -2800,18 +2927,30 @@ fn main() -> eframe::Result<()> {
             } else {
                 app.sim.duty_waits.iter().sum::<f64>() / app.sim.duty_waits.len() as f64
             };
+            // 有复原超时 ⇒ 吞吐不可持续：t/天 打成 "-"（与 CLI 的 "-" 同一约定），并在行尾点名
+            let t_day_txt = if app.sim.duty_timeouts > 0 {
+                "-".to_string()
+            } else {
+                format!("{t_day:.2}")
+            };
+            let timeout_note = if app.sim.duty_timeouts > 0 {
+                format!(" · 含 {} 次复原超时，节拍不可持续", app.sim.duty_timeouts)
+            } else {
+                String::new()
+            };
             println!(
-                "运营: 抛载 {} 件 · 平均节拍 {:.1} s · 吞吐 {:.2} t/天 · 平均复原等待 {:.0} s · 复原超时 {} 次 · 载荷 {:.0} kg · 推力 {:.0} N · 收敛带 ±{:.1} km · 交换 {} · Δv入站 {}",  // 下面再补一行 Δv 均值
+                "运营: 抛载 {} 件 · 平均节拍 {:.1} s · 吞吐 {} t/天 · 平均复原等待 {:.0} s · 复原超时 {} 次 · 载荷 {:.0} kg · 推力 {:.0} N · 收敛带 ±{:.1} km · 交换 {} · Δv入站 {}{}",
                 app.sim.duty_delivered,
                 cadence,
-                t_day,
+                t_day_txt,
                 mean_wait,
                 app.sim.duty_timeouts,
                 app.load.mass,
                 app.load.thrust_n,
                 app.load.duty_band_km,
                 ratio_label(app.load.exchange),
-                if app.load.inbound_dv >= 0.0 { format!("{:.0} m/s", app.load.inbound_dv) } else { "自动".to_string() }
+                if app.load.inbound_dv >= 0.0 { format!("{:.0} m/s", app.load.inbound_dv) } else { "自动".to_string() },
+                timeout_note
             );
             let dv_mean = if app.sim.duty_dvs.is_empty() {
                 0.0
@@ -2819,6 +2958,11 @@ fn main() -> eframe::Result<()> {
                 app.sim.duty_dvs.iter().sum::<f64>() / app.sim.duty_dvs.len() as f64
             };
             println!("运营: 每件 Δv = {:.2} m/s/圈（捕获前 → 抛载后的质心半长轴差）", dv_mean);
+            // 界面上的预警行也在自检里打一遍，便于无窗口复核
+            match app.duty_warning(&app.sim.snap()) {
+                Some(w) => println!("{w}"),
+                None => println!("运营: 预警 none（该配置在最长等待内能补回来）"),
+            }
         }
         if let Some(reason) = app.sim.fault.clone() {
             println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
