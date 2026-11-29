@@ -331,7 +331,9 @@ impl Default for Load {
             duty_band_km: 1.0,
             duty_wait_s: 20_000.0,
             thrust_n: 500.0,
-            exchange: 0.0,
+            // 入站:出站比全局默认 2.0（动量中性附近）：两个循环模式一开就是双向搬运。
+            // 0 = 单向是**对照**，不是运营方案 —— 显式设 0 仍然允许，但会触发预警。
+            exchange: 2.0,
             inbound_dv: -1.0,
         }
     }
@@ -399,6 +401,10 @@ struct Sim {
     duty_dvs: Vec<f64>,
     /// 自转角速度 ω (rad/s)：动量记账 `Δv = 2ω·L_tip·m/M` 用（取自 SkyhookConfig）
     omega: f64,
+    /// 末端朝地（tip-down）时的**最低高度** (km)：设计门限 200 / 硬底线 120 都看它
+    min_tip_km: f64,
+    /// 首次跌破 200 km 的时刻（s）：selftest 用它打印事件
+    tip_warn_t: Option<f64>,
     /// 本次捕获前的质心半长轴 / |v_cm|（Δv 记账用）
     duty_a_pre: f64,
     duty_v_pre: f64,
@@ -460,6 +466,8 @@ impl Sim {
             duty_timeouts: 0,
             duty_dvs: Vec::new(),
             omega: cfg.omega,
+            min_tip_km: f64::INFINITY,
+            tip_warn_t: None,
             duty_a_pre: 0.0,
             duty_v_pre: 0.0,
         };
@@ -704,9 +712,25 @@ impl Sim {
                 self.cm_count = (self.cm_count + 1).min(CM_TRACE);
                 self.max_v_node = 0.0; // 每秒重新计峰：判词要的是"这一秒"的节点速度，不是整段运行的
             }
+            // 末端朝地的最低高度：设计门限 200 km（阻力 29 N 量级）→ 橙字提醒；
+            // 硬底线 120 km（稠密大气）→ 直接判失效、冻结（与失效机制同一套，重置可清）
+            let r_tip = self.sk.origin.add(self.sk.rel_pos[NODES - 1]).norm();
+            let tip_km = (r_tip - R_EARTH) / 1e3;
+            if tip_km < self.min_tip_km {
+                self.min_tip_km = tip_km;
+                if self.min_tip_km < 200.0 && self.tip_warn_t.is_none() {
+                    self.tip_warn_t = Some(self.t);
+                    println!(
+                        "设计余量不足：末端朝地 {:.1} km < 200 km（阻力 29 N 量级，且快速上升）（t = {:.1} s 首次触发）",
+                        self.min_tip_km, self.t
+                    );
+                }
+            }
             if !alt.is_finite() || r <= R_EARTH || alt < 0.0 || v_node > 50e3 {
                 let msg = self.verdict(r, cmv.norm(), v_node);
                 self.fault = Some(msg);
+            } else if self.min_tip_km < 120.0 {
+                self.fault = Some(format!("末端进大气（{:.1} km），仿真中止", self.min_tip_km));
             } else if self.sk.tensions[0] <= 0.0 {
                 self.slack_t += DT;
                 if self.slack_t > 3.0 && alt < self.prev_alt {
@@ -1087,8 +1111,8 @@ impl App {
     ///
     /// 记账全部从状态读：M = 系统总质量、L_tip = 质心到末端的距离、ω 取自 SkyhookConfig、
     /// k_a 取自控制器 —— 没有一个是硬编码的。
-    fn duty_warning(&self, s: &Snap) -> Option<String> {
-        if !self.load.duty || self.load.mass <= 0.0 {
+    fn sustain_warning(&self, s: &Snap) -> Option<String> {
+        if !(self.load.duty || self.load.seq) || self.load.mass <= 0.0 {
             return None;
         }
         let mm: f64 = self.sim.sk.mass.iter().sum();
@@ -1106,7 +1130,8 @@ impl App {
         } else {
             0.0
         };
-        let dv = (dv_cost - self.load.exchange * dv_in / mm).abs() * self.load.mass;
+        let dv_signed = (dv_cost - self.load.exchange * dv_in / mm) * self.load.mass;
+        let dv = dv_signed.abs();
         // dv = (v/2)·Δa/a ⇒ Δa
         let a_t = self.sim.duty_a_target;
         let v_t = cmv.norm().max(1.0);
@@ -1118,8 +1143,24 @@ impl App {
         let t_rec = self.recovery_tau(a_post, v_post) * (da / band).ln();
         let cap = self.load.duty_wait_s.max(1.0);
         let mut lines: Vec<String> = Vec::new();
-        // r = 0（单向）：这个模式的"补能追得回来"依赖双向交换 —— 单独点名
-        if self.load.exchange <= 0.0 {
+        // 周期作业（每圈一件、节奏由自转定）：这个节拍本身就是单向搬运 —— 一开就点名，
+        // 不再等它自己掉下来才发现问题。
+        if self.load.seq {
+            lines.push(if self.load.exchange <= 0.0 {
+                format!(
+                    "⚠ 每圈一件 + {}：每圈掉 {:.1} km，单向搬运必然衰减；对照实验可以跑，但别把它当运营方案",
+                    ratio_label(self.load.exchange),
+                    da / 1e3
+                )
+            } else {
+                format!(
+                    "⚠ 每圈一件（节拍由自转定，不是由补能定）+ {}：每圈 Δa ≈ {:+.1} km（模型记账）；这个节拍只适合当对照，可持续的运营请用「运营节拍」",
+                    ratio_label(self.load.exchange),
+                    2.0 * a_t * dv_signed / v_t / 1e3
+                )
+            });
+        } else if self.load.exchange <= 0.0 {
+            // r = 0（单向）：运营节拍的"补能追得回来"依赖双向交换 —— 单独点名
             lines.push(format!(
                 "⚠ 单向（r=0）每圈掉 {:.1} km，靠补能追不回来；本模式建议 r≥2（模型估计恢复 {:.1} ks / 最长等待 {:.0} ks）",
                 da / 1e3,
@@ -1127,8 +1168,8 @@ impl App {
                 cap / 1e3
             ));
         }
-        // 载荷/推力/带宽本身撑不住：预计恢复超出最长等待
-        if t_rec > 0.97 * cap {
+        // 载荷/推力/带宽本身撑不住：预计恢复超出最长等待（运营节拍专属，周期作业已由上面那条点名）
+        if !self.load.seq && t_rec > 0.97 * cap {
             let tol = if t_rec > cap { ">" } else { "≈" };
             lines.push(format!(
                 "⚠ 该载荷在 {:.0} N / k_a={:.3} 下不可持续：每圈掉 {:.1} km，预计恢复 {:.1} ks {} 最长等待 {:.0} ks（可用 --ka-schedule on 或减小载荷）",
@@ -1286,7 +1327,8 @@ impl App {
                         "入站:出站质量比 r = m_in / m_out（CLI 的 --campaign-exchange）。\n\
                          0 = 单向（今天的行为）；tip-down 抓入站 r×抛载质量，r>1 时多出来的\n\
                          (r−1)×抛载质量在底部就地放出，剩下的抛载质量带到 tip-up 抛出。\n\
-                         **动量中性大约在 r ≈ 2.3**（入站在 1244 m/s 下带来的动量正好补上抛载拿走的）。");
+                         **动量中性大约在 r ≈ 2**（入站在 1244 m/s 下带来的动量正好补上抛载拿走的），\n\
+                         所以默认就是 2；r = 0（单向）只是对照，会一直掉轨道。");
                 ui.add(egui::DragValue::new(&mut self.load.inbound_dv).speed(10.0).range(-1.0..=2000.0)
                     .prefix("Δv入 ").suffix(" m/s"))
                     .on_hover_text(
@@ -1311,15 +1353,16 @@ impl App {
         .rect
         .width();
         let row2 = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            // 第二行条目最多（两个循环模式的控件都在这儿），间距收到 5 px 才装得下
+            ui.spacing_mut().item_spacing.x = 5.0;
             ui.checkbox(&mut self.load.auto, "自动捕获")
                 .on_hover_text("到 t = 209.4 s 自动捕获一次（--bare 预设会关掉它，之后可以再打开）");
             // 周期作业与运营节拍互斥：只显示**当前开着**那一组的时间参数（另一组的控件藏起来），
             // 这样 963 px 宽的窗口里两行也不会溢出。
             let mut seq_changed = false;
             if !self.load.duty {
-                let seq_box = ui.checkbox(&mut self.load.seq, "周期作业")
-                    .on_hover_text("周期作业（捕获 → 抛载）：按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。\n与「运营节拍」互斥：打开它会关掉运营节拍。");
+                let seq_box = ui.checkbox(&mut self.load.seq, "周期作业（每圈一件，对照用）")
+                    .on_hover_text("周期作业（每圈一件，对照用）：节奏由**自转周期**定 —— 末端朝下（tip-down）捕获、朝上（tip-up）抛载。\n这是旧假设，实测单向搬运每圈掉 0.032 m/s/kg 的轨道能量，只能当对照；可持续的运营请用「运营节拍」。\n一开就自动套用循环模式的默认值：250 kg + r = 2（双向、动量中性附近）。\n与「运营节拍」互斥：打开它会关掉运营节拍。");
                 ui.add(egui::DragValue::new(&mut self.load.seq_n).speed(0.1).range(1..=10)
                     .prefix("每 ").suffix(" 圈"));
                 seq_changed = seq_box.changed();
@@ -1327,6 +1370,11 @@ impl App {
             if seq_changed {
                 if self.load.seq {
                     self.load.duty = false; // 两个作业模式互斥
+                    // 循环模式的默认载荷 = 500 N 下可持续的那一档；普通短跑/长跑仍是 2000 kg。
+                    // 捕获与抛载都设 250 kg：这一模式本来就是"每圈一件"的搬运，两边不一样
+                    // （抓 250 抛 5000）等于每圈净丢质量，照样掉轨道。
+                    self.load.mass = 250.0;
+                    self.load.rel_mass = 250.0;
                 }
                 self.sim.load = self.load;
                 self.hist.clear();
@@ -1475,14 +1523,26 @@ impl App {
                     .monospace()
                     .color(egui::Color32::from_rgb(150, 220, 190)),
             );
-            // 不可持续预警：起飞前就把"这档载荷/这个 r 补不回来"讲清楚，但不拦着不让跑
-            if let Some(w) = self.duty_warning(&snap) {
-                ui.label(
-                    egui::RichText::new(w)
-                        .monospace()
-                        .color(egui::Color32::from_rgb(255, 180, 90)),
-                );
-            }
+        }
+        // 可持续性预警（运营节拍 / 周期作业都算）：起飞前就把"这档载荷/这个 r 补不回来"讲清楚，
+        // 但不拦着不让跑 —— 拦的是下面的末端高度硬底线。
+        if let Some(w) = self.sustain_warning(&snap) {
+            ui.label(
+                egui::RichText::new(w)
+                    .monospace()
+                    .color(egui::Color32::from_rgb(255, 180, 90)),
+            );
+        }
+        // 设计门限 200 km：末端朝地低于它就开始提醒（阻力 29 N 量级，且快速上升）
+        if self.sim.min_tip_km < 200.0 && self.sim.fault.is_none() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "⚠ 设计余量不足：末端朝地 {:.1} km < 200 km（阻力 29 N 量级，且快速上升）",
+                    self.sim.min_tip_km
+                ))
+                .monospace()
+                .color(egui::Color32::from_rgb(255, 180, 90)),
+            );
         }
         ui.add_space(4.0);
 
@@ -2748,6 +2808,11 @@ fn main() -> eframe::Result<()> {
         load.duty = false; // 与运营节拍互斥
         load.seq_n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 10);
         load.auto = false;
+        // 循环模式的默认载荷 250 kg（捕获与抛载都是它；显式给了 --mass / --load 就不动）
+        if !args.iter().any(|a| a == "--mass") && !args.iter().any(|a| a == "--load") {
+            load.mass = 250.0;
+            load.rel_mass = 250.0;
+        }
     }
     // `--duty`：运营节拍（等补能恢复）= CLI 的 `--campaign-duty`。与 `--seq` 互斥。
     if args.iter().any(|a| a == "--duty") {
@@ -2958,12 +3023,24 @@ fn main() -> eframe::Result<()> {
                 app.sim.duty_dvs.iter().sum::<f64>() / app.sim.duty_dvs.len() as f64
             };
             println!("运营: 每件 Δv = {:.2} m/s/圈（捕获前 → 抛载后的质心半长轴差）", dv_mean);
-            // 界面上的预警行也在自检里打一遍，便于无窗口复核
-            match app.duty_warning(&app.sim.snap()) {
+
+        }
+        // 可持续性预警 + 末端高度门限的事件，都在自检里打一遍（便于无窗口复核）
+        if app.load.duty || app.load.seq {
+            match app.sustain_warning(&app.sim.snap()) {
                 Some(w) => println!("{w}"),
                 None => println!("运营: 预警 none（该配置在最长等待内能补回来）"),
             }
         }
+        println!(
+            "末端门限: 末端朝地最低 {:.1} km（设计门限 200 km 首次触发 t = {}）{}",
+            app.sim.min_tip_km,
+            app.sim
+                .tip_warn_t
+                .map(|t| format!("{t:.1} s"))
+                .unwrap_or_else(|| "未触发".to_string()),
+            if app.sim.min_tip_km < 120.0 { "，已跌破 120 km 硬底线" } else { "" }
+        );
         if let Some(reason) = app.sim.fault.clone() {
             println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
             // 判词 + 最近 60 s 的质心轨迹：分得清"质心自己在掉"和"质心没事、某个节点炸了"
