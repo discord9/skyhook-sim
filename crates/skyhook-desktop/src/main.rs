@@ -56,6 +56,8 @@ const FFT_N: usize = 4096;
 /// eframe Storage 里存面板开关掩码的键
 const SHOW_KEY: &str = "skyhook.panels";
 const FFT_EVERY: usize = 100;
+/// 质心轨迹环的长度：61 个样本 × 1 s = 最近 60 s（含两端）
+const CM_TRACE: usize = 61;
 /// 已知的两个频率：自转 2π/ω = 2.39 mHz（419 s）与裸系绳的面外挠曲模态。
 /// 后者用**有符号** flex_mid 测得的 5.6 mHz（178 s）——Phase B 公布的 88.98 s 是 flex_rms 的
 /// |·| 把频率翻倍造成的假象（5.60 mHz 的 |sin| 过同一个 FFT 会落在 11.23 mHz）。
@@ -318,6 +320,14 @@ struct Sim {
     steps: usize,
     /// 中点挠曲的频谱（Phase B 的 flex_mid）
     spec: Spectrum,
+    /// 质心轨迹环（61 个样本、1 s 一个）：(t, r_cm 千米, |v_cm| 千米/秒, 该秒内的 max|v| 千米/秒)。
+    /// 失效判据靠它把"真的掉进大气"和"数值炸了"分开——只看当前这一帧是分不清的。
+    cm_trace: [(f64, f64, f64, f64); CM_TRACE],
+    /// 环里下一个要写的位置 / 已写样本数（<= CM_TRACE）
+    cm_head: usize,
+    cm_count: usize,
+    /// 本次运行里所有节点的 max|v|（米/秒）：数值失稳的直接判据
+    max_v_node: f64,
 }
 
 impl Sim {
@@ -358,6 +368,10 @@ impl Sim {
             max_abs_z: 0.0,
             steps: 0,
             spec: Spectrum::new(),
+            cm_trace: [(0.0, 0.0, 0.0, 0.0); CM_TRACE],
+            cm_head: 0,
+            cm_count: 0,
+            max_v_node: 0.0,
         };
         // `--oop` 或 `--bare` 都注入 Phase B 的零净动量法向冲量（bare 就是 Phase B 的完整配置）
         if oop || bare {
@@ -457,11 +471,26 @@ impl Sim {
         self.t += DT;
         // ---- 失效判据：坠入地球 / 张力长期为 0 且质心在下降
         {
-            let (cm, _, _, _) = self.sk.diagnostics();
+            let (cm, cmv, _, _) = self.sk.diagnostics();
             let r = cm.norm();
             let alt = r - R_EARTH;
-            if !alt.is_finite() || r <= R_EARTH || alt < 0.0 {
-                self.fault = Some(format!("质心高度 {:.0} km，已进入地球", alt / 1e3));
+            // 所有节点的 max|v|：单侧弹簧从松弛到张紧的那一下先在这里露头（质心还完全正常）
+            let v_node = self.sk.vel.iter().fold(0.0f64, |m, v| m.max(v.norm()));
+            if v_node > self.max_v_node {
+                self.max_v_node = v_node;
+            }
+            // 质心轨迹：每 1 s 一个样本（= 100 个物理步，与倍速/帧率无关），环里始终是最近 60 s。
+            // 判"数值失稳"还是"真实衰减"必须看这一段历史：炸开的那一帧 r_cm 自己也会变 0，单帧分不清。
+            if (self.steps + 1) % FFT_EVERY == 0 {
+                self.cm_trace[self.cm_head] =
+                    (self.t, r / 1e3, cmv.norm() / 1e3, self.max_v_node / 1e3);
+                self.cm_head = (self.cm_head + 1) % CM_TRACE;
+                self.cm_count = (self.cm_count + 1).min(CM_TRACE);
+                self.max_v_node = 0.0; // 每秒重新计峰：判词要的是"这一秒"的节点速度，不是整段运行的
+            }
+            if !alt.is_finite() || r <= R_EARTH || alt < 0.0 || v_node > 50e3 {
+                let msg = self.verdict(r, cmv.norm(), v_node);
+                self.fault = Some(msg);
             } else if self.sk.tensions[0] <= 0.0 {
                 self.slack_t += DT;
                 if self.slack_t > 3.0 && alt < self.prev_alt {
@@ -519,6 +548,89 @@ impl Sim {
         let in_plane = if nn > 1e-12 { r.dot(n_hat.scale(1.0 / nn)) } else { 0.0 };
         self.spec.push(in_plane as f32, out as f32);
 
+    }
+
+    /// 失效分类：只在**第一次**越过失效判据时调用一次（`r_cm` / `v_cm` 用米与米/秒，
+    /// `v_node` = 触发那一帧所有节点的 max|v|）。
+    ///
+    /// 三种判词：
+    ///   * 真实衰减 —— 质心真的掉到 100 km 大气线以内，且速度还是轨道量级；
+    ///   * 数值失稳 —— `|v_cm| > 20 km/s` 或任一节点 `|v| > 50 km/s`：dt = 0.01 s 扛不住
+    ///     单侧弹簧从松弛到张紧那一下的冲击（质心仍然健康，崩的只是一个节点的速度）；
+    ///   * 其余情况 —— 沿用原来的保守判词。
+    fn verdict(&self, r_cm: f64, v_cm: f64, v_node: f64) -> String {
+        // 判词里的 r_cm / |v_cm| 用轨迹环里**最近一个还正常的 1 s 样本**：炸开的那一帧数字
+        // 已经没有意义（单侧弹簧从松弛到张紧的一步之内 |v| 就能窜好几个量级），
+        // 而真实衰减的样本本来就是正常的，照样读得到。没有可用样本时才退回当前帧。
+        let sane = |r: f64, v: f64, vm: f64| {
+            r.is_finite() && v.is_finite() && vm.is_finite() && r > 1.0e6 && v <= 20e3 && vm <= 50e3
+        };
+        let mut pick: Option<(f64, f64, f64)> = None;
+        if self.cm_count > 0 {
+            let newest = (self.cm_head + CM_TRACE - 1) % CM_TRACE;
+            for back in 0..self.cm_count {
+                let (_, r, v, vm) = self.cm_trace[(newest + CM_TRACE - back) % CM_TRACE];
+                let (r, v, vm) = (r * 1e3, v * 1e3, vm * 1e3);
+                if sane(r, v, vm) {
+                    pick = Some((r, v, vm));
+                    break;
+                }
+            }
+        }
+        let (r_c, v_c, v_sec) = pick.unwrap_or((r_cm, v_cm, v_node));
+        // |v|_max 报"触发帧"与"上一秒峰值"里更大的那个：触发帧才是判据用的那个数
+        let v_max = if v_node.is_finite() { v_sec.max(v_node) } else { v_sec };
+        let km = |x: f64| -> String {
+            if !x.is_finite() {
+                return "—".to_string();
+            }
+            let v = x / 1e3;
+            if v.abs() < 1.0e3 {
+                format!("{v:.3}")
+            } else if v.abs() < 1.0e5 {
+                format!("{v:.1}")
+            } else {
+                format!("{v:.2e}")
+            }
+        };
+        let unstable = v_c > 20e3 || v_max > 50e3;
+        if r_c <= R_EARTH + 100e3 && !unstable {
+            return format!(
+                "轨道衰减进入大气（r ≤ R_EARTH+100 km，v_cm = {} km/s）",
+                km(v_c)
+            );
+        }
+        if unstable {
+            return format!(
+                "数值失稳（r_cm = {} km，|v_cm| = {} km/s，|v|_max = {} km/s，dt = {:.2} s 不足）",
+                km(r_c),
+                km(v_c),
+                km(v_max),
+                DT
+            );
+        }
+        format!("质心高度 {} km，已进入地球", km(r_c - R_EARTH))
+    }
+
+    /// 最近 60 s 的质心轨迹（每 5 s 一个点），失效时与判词一起打出来：
+    /// 一眼能看出是"质心自己在掉"还是"质心没事、某个节点炸了"。
+    fn print_cm_trace(&self) {
+        if self.cm_count == 0 {
+            return;
+        }
+        println!("质心轨迹（最近 {} s，每 5 s 一个点）：", self.cm_count - 1);
+        let oldest = if self.cm_count < CM_TRACE { 0 } else { self.cm_head };
+        for k in 0..self.cm_count {
+            if (self.cm_count - 1 - k) % 5 != 0 {
+                continue; // 从最新往回每 5 个样本打一个（最近的那个一定打）
+            }
+            let (t, r, v, vm) = self.cm_trace[(oldest + k) % CM_TRACE];
+            println!(
+                "  t = {:8.1} s   r_cm = {:8.1} km   |v_cm| = {:.3} km/s   |v|_max = {:6.2} km/s",
+                t, r, v, vm
+            );
+        }
+        println!("  节点 |v|_max（本次运行峰值）= {:.1} km/s", self.max_v_node / 1e3);
     }
 
     fn snap(&self) -> Snap {
@@ -1311,15 +1423,21 @@ impl App {
         for r in [
             Vec3::default(),
             world(chord, 0.0, 0.0),
+            // Y / Z 取**对称**名义幅：两端都要挂真实刻度数字（±100 m / ±30 m），
+            // 只留正方向的话负端标签会落到画幅外面。
             world(0.0, NOM_Y_M, 0.0),
+            world(0.0, -NOM_Y_M, 0.0),
             world(0.0, 0.0, NOM_Z_M),
+            world(0.0, 0.0, -NOM_Z_M),
         ] {
             bb.extend_with(ortho(tyaw, tpitch, r, 1.0, egui::Pos2::ZERO));
         }
-        let mut avail = rect.shrink(20.0);
-        avail.min.y += 30.0; // 顶部留给 Z 标签
-        avail.max.y -= 76.0; // 底部留给数值块
-        avail.max.x -= 92.0; // 右侧留给 X 标签
+        // 画幅边距 = "轴标签不许出面板"的硬预算：右 ≥100（X 的 "100 km"）、左 54（Y 的 "−100 m"）、
+        // 上 22（Z 标题）、下 74（左下角数值块，5 行 ×13 px + 6 px）。曲线只在这块里画。
+        let avail = egui::Rect::from_min_max(
+            rect.min + egui::vec2(54.0, 22.0),
+            rect.max - egui::vec2(100.0, 74.0),
+        );
         let scale = (avail.width() as f64 / bb.width().max(1.0) as f64)
             .min(avail.height() as f64 / bb.height().max(1.0) as f64);
         // bb 是在 scale=1 下量的（单位=米），换成像素后再平移到可用区域中心
@@ -1363,31 +1481,83 @@ impl App {
             let n = egui::vec2(-d.y, d.x) * 4.0;
             p.line_segment([at, at + n], egui::Stroke::new(1.0_f32, tick_col));
         };
-        // 三根轴画到"名义画幅"的边界（箭头 = 该轴的量程端点），标签就挂在箭头外面
+        // 轴标题 / 刻度数字都走这一个口子：先按对齐算出贴图框，再整体挪回面板内
+        // （上一版标签直接落在画幅外面，被面板边缘连曲线一起切掉了）
+        let label = |pos: egui::Pos2, align: egui::Align2, txt: String| {
+            let gal = p.layout_no_wrap(txt, egui::FontId::monospace(10.0), label_col);
+            let r = align.anchor_size(pos, gal.size());
+            let dx = (rect.left() + 2.0 - r.min.x).max(0.0) - (r.max.x - (rect.right() - 2.0)).max(0.0);
+            let dy = (rect.top() + 2.0 - r.min.y).max(0.0) - (r.max.y - (rect.bottom() - 2.0)).max(0.0);
+            p.galley(r.min + egui::vec2(dx, dy), gal, label_col);
+        };
+        // 三根轴：X 从 0 到弦长；Y / Z 对称到 ±名义幅（± 两端的数字才都在画幅里）
         let x_end = to_px(chord, 0.0, 0.0);
         let y_end = to_px(0.0, NOM_Y_M, 0.0);
+        let y_neg = to_px(0.0, -NOM_Y_M, 0.0);
         let z_end = to_px(0.0, 0.0, NOM_Z_M);
+        let z_neg = to_px(0.0, 0.0, -NOM_Z_M);
         arrow(origin, x_end);
-        arrow(origin, y_end);
-        arrow(origin, z_end);
+        arrow(y_neg, y_end);
+        arrow(z_neg, z_end);
         let xd = (x_end - origin).normalized();
         let yd = (y_end - origin).normalized();
         let zd = (z_end - origin).normalized();
-        for f in [0.25, 0.5, 0.75] {
-            tick(origin + (x_end - origin) * f, xd);
+        // 数字挂到轴的"画外"那一侧：X 在下右、Y 在下左、Z 在右侧
+        let nx = egui::vec2(-xd.y, xd.x);
+        let ny = egui::vec2(yd.y, -yd.x);
+        // X：0 / 25 / 50 / 75 / 100 km —— 位置是弦的四等分，数字是真实千米数。
+        // 填充带（弦↔系绳）整个落在弦的一侧，数字必须绕到带子的**另一侧**才不会被埋进去：
+        // 偏移量 = 该处带子宽度 + 10 px，方向按偏离的符号定。
+        let dir = if nodes[NODES / 2].1 < 0.0 { 1.0f32 } else { -1.0f32 };
+        for k in 0..=4 {
+            let f = k as f64 / 4.0;
+            let at = origin + (x_end - origin) * f as f32;
+            tick(at, xd);
+            let s = (f * SEGS as f64).clamp(0.0, SEGS as f64);
+            let i0 = (s.floor() as usize).min(SEGS - 1);
+            let fr = s - i0 as f64;
+            let y_m = nodes[i0].1 * (1.0 - fr) + nodes[i0 + 1].1 * fr;
+            let off = (y_m.abs() * Y_EXAG * scale) as f32 + 10.0;
+            let align = if dir > 0.0 { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_BOTTOM };
+            label(at + nx * (off * dir), align, format!("{:.0} km", chord * f / 1e3));
         }
-        tick(origin + (y_end - origin) * 0.5, yd);
-        tick(origin + (z_end - origin) * 0.5, zd);
-        // 标签放在各自轴的远端、沿轴向外偏移：X 在箭头外，Y/Z 在箭头上方
-        p.text(x_end + xd * 9.0, egui::Align2::LEFT_TOP,
-               format!("X {:.0} km（真实）", chord / 1e3),
-               egui::FontId::monospace(10.0), label_col);
-        p.text(y_end + yd * 7.0, egui::Align2::LEFT_BOTTOM,
-               format!("Y 面内弯曲 ×{:.0}", Y_EXAG),
-               egui::FontId::monospace(10.0), label_col);
-        p.text(z_end + zd * 7.0, egui::Align2::CENTER_BOTTOM,
-               format!("Z 面外 ×{:.0}", Z_EXAG),
-               egui::FontId::monospace(10.0), label_col);
+        // Y：±100 m（画幅是 ±150 m，数字仍是真实米数）
+        for v in [100.0f64, -100.0] {
+            let at = to_px(0.0, v, 0.0);
+            tick(at, yd);
+            label(
+                at + ny * 14.0,
+                egui::Align2::RIGHT_CENTER,
+                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+            );
+        }
+        // Z：±30 m
+        for v in [30.0f64, -30.0] {
+            let at = to_px(0.0, 0.0, v);
+            tick(at, zd);
+            label(
+                at + egui::vec2(7.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{}{:.0} m", if v > 0.0 { "+" } else { "−" }, v.abs()),
+            );
+        }
+        // 三根轴共用同一个原点 ⇒ 0 只标一次（Y、Z 的 0 就是那个原点）
+        // 轴标题：夸张因子只写在标题里，刻度数字一律是真实值
+        label(
+            x_end + xd * 9.0,
+            egui::Align2::LEFT_TOP,
+            format!("X 弦 {:.0} km（真实）", chord / 1e3),
+        );
+        label(
+            y_end + yd * 7.0,
+            egui::Align2::LEFT_BOTTOM,
+            format!("Y 面内弯曲 ×{:.0}", Y_EXAG),
+        );
+        label(
+            z_end + zd * 7.0,
+            egui::Align2::CENTER_BOTTOM,
+            format!("Z 面外 ×{:.0}", Z_EXAG),
+        );
 
         // ---- 两条阴影投影（x-y 平面、x-z 平面）：细而暗，压在填充带与茎下面
         let shadow = egui::Color32::from_rgb(56, 76, 100);
@@ -1477,10 +1647,9 @@ impl App {
                    "面内 dev max|y| = {:.1} m（画面 ×{:.0}）\n\
                     面外 dev max|z| = {:.3} m（画面 ×{:.0}）\n\
                     最大偏离 = {:.1} m（弦到系绳的 3D 距离，填充带 = 积分）\n\
-                    轴：X {:.0} km 真实 · Y ±{:.0} m 真实 ×{:.0} · Z ±{:.0} m 真实 ×{:.0}\n\
                     细线 = x-y / x-z 投影 · 绿/红 = T/T_nom\n\
                     yaw {:+.0}° pitch {:+.0}° · 拖拽旋转 / 双击回等轴测",
-                   max_y, Y_EXAG, max_z, Z_EXAG, max_dev, chord / 1e3, NOM_Y_M, Y_EXAG, NOM_Z_M, Z_EXAG,
+                   max_y, Y_EXAG, max_z, Z_EXAG, max_dev,
                    tyaw.to_degrees(), tpitch.to_degrees()
                ),
                egui::FontId::monospace(10.0), egui::Color32::from_rgb(150, 172, 200));
@@ -1572,6 +1741,36 @@ impl App {
             return;
         }
         let n = self.hist.len();
+        // 左侧刻度栏：min / mid / max 三个**真实数值**贴在左边缘，曲线从刻度栏右边开始
+        // （留 44 px 给 "9988.63" 这种六位数字，不然曲线会从数字上穿过去）
+        const GUTTER: f32 = 46.0;
+        let plot_l = rect.left() + GUTTER;
+        let plot_r = rect.right() - 8.0;
+        let y_of = |v: f64| top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+        let mid = 0.5 * (lo + hi);
+        let dec = if hi - lo < 0.01 { 4 } else if hi - lo < 10.0 { 2 } else { 1 };
+        for (v, align) in [
+            (hi, egui::Align2::RIGHT_TOP),
+            (mid, egui::Align2::RIGHT_CENTER),
+            (lo, egui::Align2::RIGHT_BOTTOM),
+        ] {
+            p.text(
+                egui::pos2(plot_l - 4.0, y_of(v)),
+                align,
+                format!("{v:.dec$}"),
+                egui::FontId::monospace(9.0),
+                dim,
+            );
+        }
+        // 中值虚线：点线（2 亮 3 暗），压在曲线下面
+        let mut xm = plot_l;
+        while xm < plot_r {
+            p.line_segment(
+                [egui::pos2(xm, y_of(mid)), egui::pos2((xm + 2.0).min(plot_r), y_of(mid))],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 72, 96)),
+            );
+            xm += 5.0;
+        }
         let pts: Vec<egui::Pos2> = self
             .hist
             .iter()
@@ -1582,8 +1781,8 @@ impl App {
                     1 => r.2,
                     _ => r.3,
                 };
-                let x = rect.left() + 8.0 + (rect.width() - 16.0) * (i as f32 / (n - 1) as f32);
-                let y = top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32);
+                let x = plot_l + (plot_r - plot_l) * (i as f32 / (n - 1) as f32);
+                let y = y_of(v);
                 egui::pos2(x, y)
             })
             .collect();
@@ -1604,8 +1803,8 @@ impl App {
                 top + 4.0 + (h - 10.0) * (1.0 - ((v - lo) / (hi - lo)) as f32)
             };
             let col = if inside { col } else { egui::Color32::from_rgb(92, 92, 92) };
-            let x_end = rect.right() - 8.0;
-            let mut x = rect.left() + 8.0;
+            let x_end = plot_r;
+            let mut x = plot_l;
             while x < x_end {
                 p.line_segment(
                     [egui::pos2(x, y), egui::pos2((x + 4.0).min(x_end), y)],
@@ -1625,20 +1824,24 @@ impl App {
         ][idx];
         // 窄面板（四块并排时只有 ~200 pt）用短版说明，别让 chip 被面板边缘切掉
         let narrow = rect.width() < 560.0;
+        // 量程数字已经贴在左边缘了，说明行只留名字与读法
         let cap = if narrow {
-            format!("{name}  {lo:.1} .. {hi:.1}")
+            name.to_string()
         } else {
-            format!("{name}  {lo:.3} .. {hi:.3}{hint}")
+            format!("{name}{hint}")
         };
         let w = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), egui::Color32::WHITE).size().x;
         chip(egui::pos2(rect.right() - 8.0 - w.min(rect.width() - 16.0), top + 3.0), cap,
              egui::Color32::from_rgb(150, 170, 200));
+        // 横轴就是历史环里那些样本的**仿真时间**（不是墙钟）
+        let (t0, t1) = (self.hist[0].0, self.hist[n - 1].0);
         let foot = if narrow {
-            format!("独立自动量程 · 横轴 最近 {n}/{HISTORY} 帧")
+            format!("t = {t0:.0} … {t1:.0} s（最近 {n} 帧）")
         } else {
-            format!("独立自动量程（高度不可跨条比较）· 横轴 = 最近 {n}/{HISTORY} 帧采样（不是墙钟）")
+            format!("独立自动量程（高度不可跨条比较）· t = {t0:.1} … {t1:.1} s（最近 {n} 帧，仿真时间）")
         };
-        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 12.0), egui::Align2::LEFT_TOP,
+        // 页脚从刻度栏右边起：不然会压到左下角那个 min 数字
+        p.text(egui::pos2(plot_l, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
                foot, egui::FontId::monospace(9.0), dim);
     }
 
@@ -1656,10 +1859,29 @@ impl App {
         if self.sim.spec.dirty {
             self.sim.spec.recompute();
         }
+        // 文本超宽就逐字截断（CJK 也照截）：版面里绝不出现"字被面板边缘切掉"的样子
+        let fit = |txt: &str, font: egui::FontId, maxw: f32| -> String {
+            if p.layout_no_wrap(txt.to_string(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
+                return txt.to_string();
+            }
+            let mut cs: Vec<char> = txt.chars().collect();
+            while !cs.is_empty() {
+                cs.pop();
+                let cand: String = cs.iter().chain(std::iter::once(&'…')).collect();
+                if p.layout_no_wrap(cand.clone(), font.clone(), egui::Color32::WHITE).size().x <= maxw {
+                    return cand;
+                }
+            }
+            "…".to_string()
+        };
         let x0 = rect.left() + 8.0;
         let x1 = rect.right() - 8.0;
-        let y0 = rect.top() + 56.0; // 说明行 + 两行峰值 + 两行参考标签之下才画曲线
-        let y1 = rect.bottom() - 12.0;
+        // 顶部三行（标题 / 面内峰 / 面外峰）+ 两行小字参考；面板太矮就把参考行丢掉，
+        // 而不是让它们压到曲线上（这是上一版的毛病）。
+        let narrow = rect.width() < 560.0;
+        let y1 = rect.bottom() - 16.0;
+        let y0 = if y1 - (rect.top() + 68.0) >= 30.0 { rect.top() + 68.0 } else { rect.top() + 46.0 };
+        let show_refs = y0 > rect.top() + 47.0;
         let f_to_x = |f_mhz: f64| x0 + (x1 - x0) * (f_mhz / 50.0) as f32; // 0..50 mHz
         p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)],
                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 62, 86)));
@@ -1680,10 +1902,10 @@ impl App {
                 .collect();
             p.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, col)));
         }
-        // 已知频率的竖直虚线 + 标签（每条线一个自己的行，两条靠得近也不会互相压住）
+        // 已知频率的竖直虚线（标签不在这里：它们在下面的小字参考行里）
         let marks = [(F_ROT_MHZ, format!("自转 {F_ROT_MHZ:.2} mHz (419 s)")),
                      (F_FLEX_MHZ, format!("Phase B 裸系绳 178 s（{F_FLEX_MHZ:.2} mHz）"))];
-        for (idx, (f_mhz, label)) in marks.iter().enumerate() {
+        for (f_mhz, _label) in marks.iter() {
             let x = f_to_x(*f_mhz);
             let mut y = y0;
             while y < y1 {
@@ -1691,50 +1913,59 @@ impl App {
                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(110, 110, 140)));
                 y += 8.0;
             }
-            chip(egui::pos2(x + 3.0, rect.top() + 32.0 + 12.0 * idx as f32), label.clone(),
-                 egui::Color32::from_rgb(150, 150, 175));
         }
-        // 两路各自的前两个峰
+        // 顶部：标题（左）+ 图例（右，同一行；标题先截断到图例左边，绝不互相覆盖）
+        let cap = if narrow {
+            "频谱 · 0..50 mHz".to_string()
+        } else {
+            format!("频谱 · 中点有符号弦残差 · 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样",
+                    1e3 / FFT_N as f64)
+        };
+        let legend_w = 78.0;
+        let cap = fit(&cap, egui::FontId::monospace(10.0), (x1 - legend_w - 6.0) - x0);
+        let cw = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), dim).size().x;
+        chip(egui::pos2(x0, rect.top() + 3.0), cap, dim);
+        let lx = (x1 - legend_w).max(x0 + cw + 8.0);
+        p.circle_filled(egui::pos2(lx + 4.0, rect.top() + 9.0), 3.0, col_in);
+        p.text(egui::pos2(lx + 10.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面内",
+               egui::FontId::monospace(10.0), col_in);
+        p.circle_filled(egui::pos2(lx + 44.0, rect.top() + 9.0), 3.0, col_out);
+        p.text(egui::pos2(lx + 50.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面外",
+               egui::FontId::monospace(10.0), col_out);
+        // 每个通道一行峰值（左对齐、按面板宽度截断）
         let (fi1, ti1) = self.sim.spec.peaks_in[0];
         let (fi2, ti2) = self.sim.spec.peaks_in[1];
         let (fo1, to1) = self.sim.spec.peaks_out[0];
         let (fo2, to2) = self.sim.spec.peaks_out[1];
         let excited = self.sim.spec.max_out > 1e-6;
-        let narrow = rect.width() < 560.0;
+        let maxw = (x1 - x0).max(40.0);
         let txt_in = if narrow {
-            format!("面内 峰1 {fi1:.2}({ti1:.0}s) 峰2 {fi2:.2}({ti2:.0}s) mHz")
+            format!("面内 峰1 {fi1:.2} mHz ({ti1:.0} s)")
         } else {
-            format!("面内  峰1 f = {fi1:.2} mHz (T = {ti1:.1} s)   峰2 f = {fi2:.2} mHz (T = {ti2:.1} s)   峰幅 ≈ {:.2} m",
+            format!("面内 峰1 {fi1:.2} mHz ({ti1:.0} s) · 峰2 {fi2:.2} mHz ({ti2:.0} s) · 峰幅 ≈ {:.2} m",
                     self.sim.spec.amp_in)
         };
         let txt_out = if !excited {
-            "面外  恒为零（面外未受激）".to_string()
+            "面外 恒为零（面外未受激）".to_string()
         } else if narrow {
-            format!("面外 峰1 {fo1:.2}({to1:.0}s) 峰2 {fo2:.2}({to2:.0}s) mHz")
+            format!("面外 峰1 {fo1:.2} mHz ({to1:.0} s)")
         } else {
-            format!("面外  峰1 f = {fo1:.2} mHz (T = {to1:.1} s)   峰2 f = {fo2:.2} mHz (T = {to2:.1} s)   峰幅 ≈ {:.2} m",
+            format!("面外 峰1 {fo1:.2} mHz ({to1:.0} s) · 峰2 {fo2:.2} mHz ({to2:.0} s) · 峰幅 ≈ {:.2} m",
                     self.sim.spec.amp_out)
         };
         for (row, txt, col) in [(1usize, txt_in, col_in), (2, txt_out, col_out)] {
-            let w = p.layout_no_wrap(txt.clone(), egui::FontId::monospace(10.0), col).size().x;
-            chip(egui::pos2(rect.right() - 8.0 - w, rect.top() + 3.0 + 11.0 * row as f32), txt, col);
+            let txt = fit(&txt, egui::FontId::monospace(10.0), maxw);
+            chip(egui::pos2(x0, rect.top() + 3.0 + 13.0 * row as f32), txt, col);
         }
-        // 说明行 + 图例（左下角、同一行）
-        let cap = if narrow {
-            "频谱 · 有符号弦残差 · 0..50 mHz".to_string()
-        } else {
-            format!("频谱 · 中点有符号弦残差（面内 / 面外）· 0..50 mHz · 分辨率 {:.3} mHz · 4096 点 / 1 s 采样",
-                    1e3 / FFT_N as f64)
-        };
-        let cw = p.layout_no_wrap(cap.clone(), egui::FontId::monospace(10.0), dim).size().x;
-        chip(egui::pos2(x0, rect.top() + 3.0), cap, dim);
-        p.circle_filled(egui::pos2(x0 + cw + 14.0, rect.top() + 9.0), 3.0, col_in);
-        p.text(egui::pos2(x0 + cw + 20.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面内",
-               egui::FontId::monospace(10.0), col_in);
-        p.circle_filled(egui::pos2(x0 + cw + 62.0, rect.top() + 9.0), 3.0, col_out);
-        p.text(egui::pos2(x0 + cw + 68.0, rect.top() + 4.0), egui::Align2::LEFT_TOP, "面外",
-               egui::FontId::monospace(10.0), col_out);
-        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 12.0), egui::Align2::LEFT_TOP,
+        // 小一号的参考行（已知频率），面板装不下就整块丢掉
+        if show_refs {
+            for (idx, (_f, label)) in marks.iter().enumerate() {
+                let txt = fit(label, egui::FontId::monospace(9.0), maxw);
+                chip(egui::pos2(x0, rect.top() + 45.0 + 11.0 * idx as f32), txt,
+                     egui::Color32::from_rgb(150, 150, 175));
+            }
+        }
+        p.text(egui::pos2(rect.left() + 8.0, rect.bottom() - 3.0), egui::Align2::LEFT_BOTTOM,
                if narrow { "1 s 采样 · 4096 点 · 轴向 13 s 见 T_hub" } else {
                    "采样在物理步里做（每 100 步 = 1 s 仿真时间，与倍速无关）· 轴向呼吸模态（~13 s / 77 mHz）是纵向的，两条横向通道里都没有——看 T_hub 那条曲线的振荡"
                },
@@ -1975,8 +2206,10 @@ fn main() -> eframe::Result<()> {
             app.sim.spec.peaks_out[1].0,
             app.sim.spec.amp_out,
         );
-        if let Some(reason) = &app.sim.fault {
+        if let Some(reason) = app.sim.fault.clone() {
             println!("系统失效：{reason}（t = {:.1} s 检测到）", app.sim.t);
+            // 判词 + 最近 60 s 的质心轨迹：分得清"质心自己在掉"和"质心没事、某个节点炸了"
+            app.sim.print_cm_trace();
             eprintln!("FAIL: 系统失效：{reason}");
             std::process::exit(1);
         }
