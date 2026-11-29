@@ -260,6 +260,31 @@ impl Spectrum {
     }
 }
 
+/// 负载/捕获相关的可调项（控制栏「负载」组编辑的就是它；重置回到这里的 Default）。
+#[derive(Clone, Copy)]
+struct Load {
+    /// 捕获质量 (kg)
+    mass: f64,
+    /// 捕获法向误差 dz (m/s)：加在捕获速度误差的 z 分量上，0 = 与旧行为逐位一致
+    dz: f64,
+    /// 抛载质量 (kg)
+    rel_mass: f64,
+    /// 到点自动捕获（`--bare` 的预设会把它关掉，之后可以再单独打开）
+    auto: bool,
+    /// 初始带载：t = 0 就把载荷装在末端（只加质量，不动速度）
+    initial: bool,
+    /// 周期作业（捕获 → 抛载），按姿态触发
+    seq: bool,
+    /// 作业周期：每 N 圈做一次
+    seq_n: u32,
+}
+
+impl Default for Load {
+    fn default() -> Self {
+        Self { mass: 2000.0, dz: 0.0, rel_mass: 5000.0, auto: true, initial: false, seq: false, seq_n: 1 }
+    }
+}
+
 struct Sim {
     sk: Skyhook,
     ctrl: HierarchicalController,
@@ -275,6 +300,14 @@ struct Sim {
     bare: bool,
     /// 本次运行里 `max|z|`（节点相对主站的面外位移峰值，米）：selftest 用它断言
     max_abs_z: f64,
+    /// 负载/捕获配置（控制栏可改）
+    load: Load,
+    /// 周期作业状态：已完成的圈数、事件计数、上/下穿越的去抖标志
+    seq_rot: usize,
+    seq_k: usize,
+    seq_down_armed: bool,
+    seq_up_armed: bool,
+    seq_last_t: f64,
     /// 物理步计数：频谱按"每 100 步（1 s 仿真时间）"采样，与帧率/倍速无关
     steps: usize,
     /// 中点挠曲的频谱（Phase B 的 flex_mid）
@@ -282,7 +315,10 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(mode: Mode, oop: bool, bare: bool) -> Self {
+    fn new(mode: Mode, oop: bool, bare: bool, mut load: Load) -> Self {
+        if bare {
+            load.auto = false; // --bare 预设：关掉自动捕获（之后可再单独打开）
+        }
         let cfg = SkyhookConfig::default();
         let seg = cfg.total_len / cfg.n_segments as f64;
         let sk = Skyhook::new(&cfg);
@@ -300,7 +336,13 @@ impl Sim {
             captured: false,
             released: false,
             payload: 0.0,
-            auto_capture: !bare,
+            auto_capture: load.auto,
+            load,
+            seq_rot: 0,
+            seq_k: 0,
+            seq_down_armed: true,
+            seq_up_armed: true,
+            seq_last_t: 0.0,
             mode,
             oop,
             bare,
@@ -311,6 +353,12 @@ impl Sim {
         // `--oop` 或 `--bare` 都注入 Phase B 的零净动量法向冲量（bare 就是 Phase B 的完整配置）
         if oop || bare {
             sim.kick_out_of_plane();
+        }
+        // 初始带载：t = 0 就把载荷装到末端（只加质量、先动量为零 ⇒ 速度不变）
+        if load.initial && load.mass > 0.0 {
+            sim.sk.capture_payload(load.mass, Vec3::default());
+            sim.captured = true;
+            sim.payload += load.mass;
         }
         sim
     }
@@ -335,14 +383,56 @@ impl Sim {
 
     fn step_once(&mut self) {
         if self.auto_capture && !self.captured && self.t >= CAPTURE_T {
-            self.sk.capture_payload(2000.0, Vec3::xy(-40.0, 30.0));
+            let (m, dz) = (self.load.mass, self.load.dz);
+            self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, dz));
             self.captured = true;
             self.payload += 2000.0;
         }
         if self.mode == Mode::Long && !self.released && self.t >= RELEASE_T {
-            self.sk.release_payload(2000.0, Vec3::default()); // 无分离残差 = 旧行为
+            self.sk.release_payload(self.load.mass.min(self.sk.mass[NODES - 1] - 1.0), Vec3::default());
             self.released = true;
             self.payload = (self.payload - 2000.0).max(0.0);
+        }
+        // 周期作业：按姿态触发（tip-down 捕获 / tip-up 抛载），每 N 圈做一次
+        if self.load.seq {
+            let n = self.load.seq_n.max(1) as usize;
+            let align = self.sk.tip_radial_alignment();
+            // 去抖：离开窗口才重新武装，一次穿越只出一次事件
+            if align > -0.80 {
+                self.seq_down_armed = true;
+            }
+            if align < 0.80 {
+                self.seq_up_armed = true;
+            }
+            if align < -0.95 && self.seq_down_armed && self.payload < 1.0 && self.seq_rot % n == 0 {
+                self.seq_down_armed = false;
+                let m = self.load.mass;
+                if m > 0.0 {
+                    self.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
+                    self.captured = true;
+                    self.payload += m;
+                    self.seq_k += 1;
+                    self.seq_last_t = self.t;
+                    let (cm, _, _, _) = self.sk.diagnostics();
+                    println!(
+                        "作业: 第 {} 次捕获 t = {:.1} s · 质心高度 {:.1} km · max|z| = {:.1} m",
+                        self.seq_k, self.t, (cm.norm() - R_EARTH) / 1e3, self.max_abs_z
+                    );
+                }
+            } else if align > 0.95 && self.seq_up_armed && self.payload >= 1.0 {
+                self.seq_up_armed = false;
+                let m = self.load.rel_mass.min(self.sk.mass[NODES - 1] - 1.0);
+                self.sk.release_payload(m, Vec3::default());
+                self.released = true;
+                self.payload = (self.payload - m).max(0.0);
+                self.seq_rot += 1;
+                self.seq_last_t = self.t;
+                let (cm, _, _, _) = self.sk.diagnostics();
+                println!(
+                    "作业: 第 {} 圈抛载 t = {:.1} s · 质心高度 {:.1} km · max|z| = {:.1} m",
+                    self.seq_rot, self.t, (cm.norm() - R_EARTH) / 1e3, self.max_abs_z
+                );
+            }
         }
         if self.captured {
             self.ctrl.update_spinal(&mut self.sk, DT);
@@ -437,8 +527,8 @@ impl Sim {
     }
 
     fn reset(&mut self) {
-        let (mode, oop, bare) = (self.mode, self.oop, self.bare);
-        *self = Sim::new(mode, oop, bare); // t = 0 重建：冲量因此永远打在 t = 0
+        let (mode, oop, bare, load) = (self.mode, self.oop, self.bare, self.load);
+        *self = Sim::new(mode, oop, bare, load); // t = 0 重建：冲量因此永远打在 t = 0
     }
 
     /// 切换"裸系绳"（Phase B 原配置）：同样重置到 t = 0。
@@ -530,6 +620,8 @@ struct App {
     reserved_bottom: f32,
     /// 每块面板当前的位置（拖拽会改它；重摆会覆盖它）
     panel_pos: [Option<egui::Pos2>; 4],
+    /// 控制栏「负载」组的当前值（重置回到默认）
+    load: Load,
     /// 上一帧各面板是否可见（用于"从关闭变打开 ⇒ 回默认格子"）
     prev_show: [bool; 4],
     /// 上一帧各面板的实际矩形（自检/调试用）
@@ -541,7 +633,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, mode: Mode, oop: bool, bare: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mode: Mode, oop: bool, bare: bool, load: Load) -> Self {
         install_cjk_font(&cc.egui_ctx);
         // 面板开关跨启动保留：eframe 的 Storage 存一个 4 字符掩码，不用引入 serde
         let mask = cc
@@ -550,7 +642,7 @@ impl App {
             .unwrap_or_else(|| "1111".to_string());
         let bit = |i: usize| mask.as_bytes().get(i).map(|b| *b == b'1').unwrap_or(true);
         Self {
-            sim: Sim::new(mode, oop, bare),
+            sim: Sim::new(mode, oop, bare, load),
             paused: false,
             speed: 20.0,
             hist: Vec::new(),
@@ -573,6 +665,7 @@ impl App {
             view_area: egui::Rect::NOTHING,
             reserved_bottom: 0.0,
             panel_pos: [None; 4],
+            load,
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
@@ -610,22 +703,53 @@ impl App {
             for x in [1.0, 5.0, 20.0] {
                 ui.selectable_value(&mut self.speed, x, format!("{x:.0}×"));
             }
-            if ui.button("立即捕获 2 t").clicked() {
-                self.sim.sk.capture_payload(2000.0, Vec3::xy(-40.0, 30.0));
+            if ui.button("立即捕获").clicked() {
+                let m = self.load.mass;
+                self.sim.sk.capture_payload(m, Vec3::new(-40.0, 30.0, self.load.dz));
                 self.sim.captured = true;
-                self.sim.payload += 2000.0;
+                self.sim.payload += m;
                 self.flash_t = self.sim.t;
             }
-            if ui.button("抛载 2 t").clicked() {
-                self.sim.sk.release_payload(2000.0, Vec3::default()); // 无分离残差 = 旧行为
+            if ui.button("抛载（按抛载质量）").clicked() {
+                let m = self.load.rel_mass.min(self.sim.sk.mass[NODES - 1] - 1.0);
+                self.sim.sk.release_payload(m, Vec3::default()); // 无分离残差 = 旧行为
                 self.sim.released = true;
-                self.sim.payload = (self.sim.payload - 2000.0).max(0.0);
+                self.sim.payload = (self.sim.payload - m).max(0.0);
                 self.flash_t = self.sim.t;
             }
-            if ui.button("抛载 5 t（看松弛）").clicked() {
-                self.sim.sk.release_payload(5000.0, Vec3::default());
-                self.sim.released = true;
-                self.flash_t = self.sim.t;
+            // 负载组：质量、捕获法向误差、抛载质量、自动捕获、初始带载
+            ui.separator();
+            ui.label("负载");
+            ui.add(egui::DragValue::new(&mut self.load.mass).speed(50.0).range(0.0..=5000.0)
+                .prefix("捕获 ").suffix(" kg"));
+            ui.add(egui::DragValue::new(&mut self.load.dz).speed(0.1).range(-10.0..=10.0)
+                .prefix("dz ").suffix(" m/s"))
+                .on_hover_text("捕获速度误差的法向（z）分量，对应 CLI 的 --capture-dz。默认 0 与旧行为逐位一致。");
+            ui.add(egui::DragValue::new(&mut self.load.rel_mass).speed(50.0).range(0.0..=5000.0)
+                .prefix("抛载 ").suffix(" kg"));
+            ui.checkbox(&mut self.load.auto, "自动捕获")
+                .on_hover_text("到 t = 209.4 s 自动捕获一次（--bare 预设会关掉它，之后可以再打开）");
+            let seq_box = ui.checkbox(&mut self.load.seq, "周期作业（捕获 → 抛载）")
+                .on_hover_text("按姿态触发：末端朝下（tip-down）捕获、朝上（tip-up）抛载；每个穿越只出一次事件。");
+            ui.add(egui::DragValue::new(&mut self.load.seq_n).speed(0.1).range(1..=10)
+                .prefix("每 ").suffix(" 圈"));
+            if seq_box.changed() {
+                self.sim.load = self.load;
+                self.hist.clear();
+            } else {
+                self.sim.load.seq = self.load.seq;
+                self.sim.load.seq_n = self.load.seq_n;
+            }
+            // 其余字段每帧同步（drag 是就地改的）
+            self.sim.load.mass = self.load.mass;
+            self.sim.load.dz = self.load.dz;
+            self.sim.load.rel_mass = self.load.rel_mass;
+            self.sim.load.auto = self.load.auto;
+            self.sim.auto_capture = self.load.auto;
+            if ui.checkbox(&mut self.load.initial, "初始带载").changed() {
+                self.sim.load = self.load;
+                self.sim.reset(); // 重新从 t = 0 开始，带上/卸下初始载荷
+                self.hist.clear();
             }
             ui.separator();
             ui.checkbox(&mut self.sim.ctrl.enable_spinal, "脊髓");
@@ -633,13 +757,15 @@ impl App {
             ui.checkbox(&mut self.sim.ctrl.enable_brain, "大脑");
             // 面外场景（RFC-0002 §3 Phase B）：勾上 = 重置到 t = 0 并打一个法向速度冲量
             let mut oop = self.sim.oop;
-            if ui.checkbox(&mut oop, "面外模态 --oop").changed() {
+            let oop_box = ui.checkbox(&mut oop, "面外初始扰动（1 m/s）").on_hover_text("在 t=0 给末端一个沿轨道面法向的 1 m/s 速度冲量，主站反向补偿，总动量为零、质心轨道不动。不勾时平面平衡解使 z 恒为 0（不是“三维没开”）。");
+            if oop_box.changed() {
                 self.sim.set_oop(oop);
                 self.hist.clear();
             }
             // 裸系绳 = Phase B 的原配置：不捕获载荷、控制器全关（频谱里应看到 89 s 的模态）
             let mut bare = self.sim.bare;
-            if ui.checkbox(&mut bare, "裸系绳 --bare").changed() {
+            let bare_box = ui.checkbox(&mut bare, "空载无控（Phase B 场景）").on_hover_text("关掉自动捕获与三层控制器，得到 CLI --out-of-plane 测量的同一套裸系绳配置，用于对照模态频率。");
+            if bare_box.changed() {
                 self.sim.set_bare(bare);
                 self.hist.clear();
             }
@@ -1664,12 +1790,30 @@ fn main() -> eframe::Result<()> {
     let oop = args.iter().any(|a| a == "--oop");
     // `--bare`：Phase B 的原配置（不捕获载荷 + 控制器全关 + 同一个法向冲量）
     let bare = args.iter().any(|a| a == "--bare");
+    // 负载/作业的实验入口：`--load 4000`（初始带载 + 捕获质量）、`--dz 5`、`--seq N`（每 N 圈作业）
+    let mut load = Load::default();
+    if let Some(i) = args.iter().position(|a| a == "--load") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.mass = v.clamp(0.0, 5000.0);
+            load.initial = true;
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--dz") {
+        if let Some(v) = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()) {
+            load.dz = v.clamp(-10.0, 10.0);
+        }
+    }
+    if let Some(i) = args.iter().position(|a| a == "--seq") {
+        load.seq = true;
+        load.seq_n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1u32).clamp(1, 10);
+        load.auto = false;
+    }
     let selftest = args.iter().position(|a| a == "--selftest");
     if let Some(i) = selftest {
         let n: usize = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(60);
         let ctx = egui::Context::default();
         let font = install_cjk_font(&ctx);
-        let mut app = App::new_dummy(oop, bare);
+        let mut app = App::new_dummy(oop, bare, load);
         // 中文字形是否真的进来：'中' 的宽度应接近整字宽（全角），而不是回退豆腐块的窄框。
         // egui 要跑过一帧才建立字体表，所以先空转一帧再查询。
         let _ = ctx.run(egui::RawInput::default(), |_| {});
@@ -1788,7 +1932,7 @@ fn main() -> eframe::Result<()> {
         options.persist_window = false; // 指定了尺寸就别让上次记住的尺寸盖掉它
     }
     eframe::run_native("Skyhook 3D", options, Box::new(move |cc| {
-        let mut app = App::new(cc, Mode::Short, oop, bare);
+        let mut app = App::new(cc, Mode::Short, oop, bare, load);
         if let Some((y, p)) = cam_arg {
             app.yaw = y.to_radians();
             app.pitch = p.to_radians();
@@ -1800,9 +1944,9 @@ fn main() -> eframe::Result<()> {
 }
 
 impl App {
-    fn new_dummy(oop: bool, bare: bool) -> Self {
+    fn new_dummy(oop: bool, bare: bool, load: Load) -> Self {
         Self {
-            sim: Sim::new(Mode::Short, oop, bare),
+            sim: Sim::new(Mode::Short, oop, bare, load),
             paused: false,
             speed: 20.0,
             hist: Vec::new(),
@@ -1825,6 +1969,7 @@ impl App {
             view_area: egui::Rect::NOTHING,
             reserved_bottom: 0.0,
             panel_pos: [None; 4],
+            load,
             prev_show: [true; 4],
             last_rects: [egui::Rect::NOTHING; 4],
             settle: 150,
