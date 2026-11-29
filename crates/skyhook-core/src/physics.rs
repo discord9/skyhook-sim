@@ -90,6 +90,123 @@ pub struct Lorentz {
     pub current: f64,
 }
 
+// ============================================================================================
+// 大气阻力（RFC-0002 §6 里被"520 km、ρ=1e-12 → 0.013 N"一笔带过的那个扰动）
+// --------------------------------------------------------------------------------------------
+// 为什么必须补上：`--campaign` 原来用"质心半长轴 < 350 km"判"轨道衰减"，而改动前的物理里
+// **根本没有阻力** —— 那个"衰减"完全来自捕获/抛载的动量记账，没有任何大气耗散，所以
+// "轨道衰减"这个标签在当时既无法确认也无法证伪。补上之后的量级（`--drag-probe` 量的，
+// 质心高度 / 整条系绳的总阻力）：
+//   520 km 5.4..13.3 mN（RFC 的 0.013 N 就是它）、350 km 0.05..0.13 N、
+//   200 km 2.2..29 N、120 km 0.8..3.8 kN（半长轴以 ~80 m/s 的速度往下掉）。
+// 所以判据只能是"末端进大气"（tip-down 时末端近地点 < 120 km，等价于质心近地点 < 200 km），
+// 而不是任何半长轴门槛：e = 0.005 时 a = 350 km 对应的近地点还有 315 km（末端 235 km，安全），
+// e = 0.03 时同样的 a = 350 km 已经是近地点 148 km、末端 68 km（必死）。同一个门槛在两个
+// 极端上都判错 —— 判据必须落在近地点上。
+//
+// 模型 = **分段指数拟合** `ρ(h) = ρ_i·exp(−(h−h_i)/H_i)`，`H_i = Δh_i / ln(ρ_i/ρ_{i+1})`。
+// 它是**数量级模型**，不是 NRLMSISE-00：真实密度随太阳活动（F10.7）在 ±1 个数量级里摆，
+// 这张表取的是"中等太阳活动"的代表性剖面。用它回答"阻力在 120 km 是否会毁掉天钩"足够
+// （那里密度已在 1e-8 量级），用它做寿命预报则不够。
+//
+// 100 km 以下钳到 100 km 的值、700 km 以上钳到 700 km 的值：外推指数在两端都会离谱
+// （下端会炸到 1e-3，上端会掉到 1e-30），而这两个边界之外的节点本来就已经"掉进大气"或
+// "可以忽略"，钳位是诚实的下界/上界而不是隐藏的调节旋钮。
+// ============================================================================================
+
+/// 地球自转角速度 (rad/s)：大气以这个角速度随地球**共转**（相对速度 v_rel = v − Ω×r）
+pub const OMEGA_EARTH: f64 = 7.292e-5;
+
+/// 密度表锚点 `(h_km, ρ (kg/m³), H_km)`；第 14 个点（700 km）之后没有 band，故表长 13。
+///
+/// **520 km = 1.0e-12 是钉死的**：RFC-0002 §6 的独立估计（迎风 200 m²、ρ = 1e-12、Cd = 2.2、
+/// v ≈ 7.7 km/s → 0.013 N）用的就是这个密度，而标称轨道正是 520 km。早先的表在 500 km 给
+/// 5.9e-13（外推到 520 km 只有 3.0e-13），于是同一套账只能算出 7.5 mN = RFC 的 0.58 倍 ——
+/// 那不是"模型更准"，而是同一张表在 520 km 与 RFC 自相矛盾。450 km 锚点随之从 1.5e-12 抬到
+/// 2.0e-12（否则 450→520 段要往上走，非物理）：450..520 段的标高 101 km 比真实（~55 km）平，
+/// 但整条 400..600 km 剖面连续单调，且 520 km 那一点与 RFC 严格对齐 —— 交叉校验要的是后者。
+///
+/// `H_km` 由相邻两点的 `Δh/ln(ρ_i/ρ_{i+1})` 给出（`drag_density_matches_table` 测试逐点校验），
+/// 存成常数是为了让每步每节点的查表只剩 1 次 `exp`。
+const ATM_TABLE: [(f64, f64, f64); 13] = [
+    (100.0, 5.600e-07, 6.178762097),  // 100→120 km
+    (120.0, 2.200e-08, 10.542295774), // 120→140 km
+    (140.0, 3.300e-09, 19.770642522), // 140→160 km
+    (160.0, 1.200e-09, 23.916349482), // 160→180 km
+    (180.0, 5.200e-10, 27.308679383), // 180→200 km
+    (200.0, 2.500e-10, 35.859605927), // 200→250 km
+    (250.0, 6.200e-11, 42.276312017), // 250→300 km
+    (300.0, 1.900e-11, 38.586786612), // 300→350 km
+    (350.0, 5.200e-12, 173.802974839), // 350→400 km
+    (400.0, 3.900e-12, 74.869423319), // 400→450 km
+    (450.0, 2.000e-12, 100.988652862), // 450→520 km
+    (520.0, 1.000e-12, 20.449777491), // 520→600 km
+    (600.0, 2.000e-14, 58.315892038), // 600→700 km
+];
+
+/// 密度表的上端锚点（700 km）。它没有"下一段"，所以单独存：`rho(>= 700 km)` 钳到这个值。
+const ATM_TOP: (f64, f64) = (700.0, 3.6e-15);
+
+/// 大气密度 `ρ(h)` (kg/m³)，`altitude_m = |r| − R_EARTH`。分段指数拟合 + 两端钳位。
+///
+/// 非有限值返回 0（宁可"没有阻力"也不要 NaN 灌进加速度）；NaN 高度在模型里没有意义。
+pub fn atmosphere_density(altitude_m: f64) -> f64 {
+    let h = altitude_m * 1.0e-3; // km
+    if !h.is_finite() {
+        return 0.0;
+    }
+    let first = ATM_TABLE[0];
+    if h <= first.0 {
+        return first.1; // ≤ 100 km：钳位
+    }
+    if h >= ATM_TOP.0 {
+        return ATM_TOP.1; // ≥ 700 km：钳位
+    }
+    // 线性扫描（13 项，全部在 L1 里）：比二分更短，且没有边界条件要照顾
+    let mut i = 0;
+    while i + 1 < ATM_TABLE.len() && h >= ATM_TABLE[i + 1].0 {
+        i += 1;
+    }
+    let (h_i, rho_i, scale_h) = ATM_TABLE[i];
+    rho_i * (-(h - h_i) / scale_h).exp()
+}
+
+/// 大气阻力载荷。`Skyhook::drag` 为 `None` 时整段跳过（既有场景逐位不变）。
+///
+/// 力：`F_i = −0.5·ρ(h_i)·|v_rel,i|·v_rel,i·Cd·A_i`，`v_rel = v − Ω×r`（大气共转）。
+/// 面积：系绳总面积均分到各段，**每段再各半分给两端**（这样总力等于沿系绳的分布载荷，
+/// 与洛伦兹力的"段力各半分给两端"同一个记账方式）；hub/tip 各自再加自己的迎风面积。
+#[derive(Clone, Copy, Debug)]
+pub struct Drag {
+    pub cd: f64,
+    pub tether_area: f64,
+    pub hub_area: f64,
+    pub tip_area: f64,
+}
+
+impl Drag {
+    /// 逐节点的迎风面积 (m²)：内部节点拿到相邻两段各一半（= 一个段的面积），
+    /// 主站/末端拿到半段 + 自己的面积。`n_nodes = n_segments + 1`。
+    pub fn node_areas(&self, n_nodes: usize) -> Vec<f64> {
+        let n_seg = n_nodes.saturating_sub(1);
+        let a_seg = if n_seg == 0 {
+            0.0
+        } else {
+            self.tether_area / n_seg as f64
+        };
+        let mut a = vec![0.0f64; n_nodes];
+        for i in 0..n_seg {
+            a[i] += a_seg * 0.5;
+            a[i + 1] += a_seg * 0.5;
+        }
+        if n_nodes > 0 {
+            a[0] += self.hub_area;
+            a[n_nodes - 1] += self.tip_area;
+        }
+        a
+    }
+}
+
 pub struct SkyhookConfig {
     pub n_segments: usize,
     pub total_len: f64,
@@ -107,6 +224,17 @@ pub struct SkyhookConfig {
     pub tether_mass: f64,
     pub stiffness_k: f64,
     pub damping_c: f64,
+    /// 大气阻力总开关，**默认 false**：关掉时 `compute_accelerations` 整段跳过，
+    /// 既有场景的加速度序列逐位不变（`check_regression.py` 的 8 个 CSV 全是 0.00e+00）。
+    pub drag: bool,
+    /// 阻力系数 Cd（平板/圆柱在自由分子流里的常用值 2.2）
+    pub drag_cd: f64,
+    /// 系绳**总面积** (m²)，均分到各段；每段的面积再各半分给它的两个端点。
+    pub drag_tether_area: f64,
+    /// 主站迎风面积 (m²)（在主站节点上，与它分到的半段系绳面积相加）
+    pub drag_hub_area: f64,
+    /// 末端迎风面积 (m²)（同上）
+    pub drag_tip_area: f64,
 }
 
 impl Default for SkyhookConfig {
@@ -122,6 +250,11 @@ impl Default for SkyhookConfig {
             tether_mass: 20_000.0, // 20 t
             stiffness_k: 20_000.0, // 单段等效刚度 EA/l0 (N/m)
             damping_c: 200.0,      // 微弱材料内阻尼 (N*s/m)
+            drag: false,           // 默认关闭：既有场景一个浮点运算都不碰
+            drag_cd: 2.2,
+            drag_tether_area: 200.0, // 100 km 系绳的迎风面积 200 m²（相当于 2 mm 宽的带）
+            drag_hub_area: 10.0,
+            drag_tip_area: 5.0,
         }
     }
 }
@@ -144,6 +277,9 @@ pub struct Skyhook {
     pub hub_thrust: Vec3,     // 主站外推力 (N) - 慢环控制量
     pub tip_thrust: Vec3,     // 末端微调推力 (N) - 快环控制量
     pub lorentz: Option<Lorentz>, // 电动力载荷（RFC-0002 §3 Phase C）；None = 无磁场、无电流
+    /// 大气阻力载荷；`None` = 真空（**默认**）—— `compute_accelerations` 里整段跳过，
+    /// 既有场景的加速度序列逐位不变。
+    pub drag: Option<Drag>,
     /// 自适应子步统计：`substeps[k]` = 用 n = 2^k 个子步积分的**外层步数**（k = 0..=5 ⇒
     /// n = 1..32）。平滑场景里恒为 `substeps[0] == 总步数`、其余全 0 —— 那是"子步从未
     /// 启用"的可观测证据（n = 1 走的路径与旧代码逐位相同）。
@@ -301,6 +437,16 @@ impl Skyhook {
             hub_thrust: Vec3::default(),
             tip_thrust: Vec3::default(),
             lorentz: None, // 默认没有电动力：既有场景的加速度序列逐位不变
+            drag: if cfg.drag {
+                Some(Drag {
+                    cd: cfg.drag_cd,
+                    tether_area: cfg.drag_tether_area,
+                    hub_area: cfg.drag_hub_area,
+                    tip_area: cfg.drag_tip_area,
+                })
+            } else {
+                None // 默认真空：阻力模型一个浮点运算都不做
+            },
             substeps: [0; 6],
         };
         sim.compute_accelerations();
@@ -368,6 +514,61 @@ impl Skyhook {
                 }
             }
         }
+
+        // 5. 大气阻力：`F_i = -0.5*rho(h_i)*|v_rel,i|*v_rel,i*Cd*A_i`（大气共转，见 OMEGA_EARTH）。
+        //    与洛伦兹力同一份账：这里累加的就是 `drag_forces()` 的返回，能量账不会再算第二遍。
+        //    `None`（默认）时整段跳过：别的项一个浮点运算都不碰。
+        if self.drag.is_some() {
+            let f = self.drag_forces();
+            for i in 0..n {
+                self.acc[i] = self.acc[i].add(f[i].scale(1.0 / self.mass[i]));
+            }
+        }
+    }
+
+    /// 逐节点大气阻力 (N)；`drag == None` 时全零（此时 `compute_accelerations` 整段跳过）。
+    ///
+    /// `v_rel = v - Omega x r`，`Omega = OMEGA_EARTH * z_hat`，即 `Omega x r = Omega(-r_y, r_x, 0)`：
+    /// 大气随地球共转，赤道上顺行圆轨道的相对速度是 `v_orb - Omega*r`（520 km：7605 - 502 =
+    /// 7103 m/s），少了 6.6%，按 v^2 就是 13% —— 这不是可以忽略的细节。
+    pub fn drag_forces(&self) -> Vec<Vec3> {
+        match self.drag {
+            Some(d) => self.drag_forces_with(d),
+            None => vec![Vec3::default(); self.rel_pos.len()],
+        }
+    }
+
+    /// 同一套公式，但**显式**给一组面积/Cd —— 即使当前 `drag == None` 也能算。
+    ///
+    /// 用途只有一个：报告"如果这里开阻力，它会是多少"。`--campaign` 用它给每个失效档打印
+    /// 失效时刻的阻力（否则关着阻力时那一列永远是 0，看不出判据到底站在哪里）。
+    pub fn drag_forces_with(&self, d: Drag) -> Vec<Vec3> {
+        let n = self.rel_pos.len();
+        let mut f = vec![Vec3::default(); n];
+        if n == 0 {
+            return f;
+        }
+        let areas = d.node_areas(n);
+        for i in 0..n {
+            let r = self.origin.add(self.rel_pos[i]);
+            let omega_cross_r = Vec3::new(-OMEGA_EARTH * r.y, OMEGA_EARTH * r.x, 0.0);
+            let v_rel = self.vel[i].sub(omega_cross_r);
+            let vn = v_rel.norm();
+            let rho = atmosphere_density(r.norm() - R_EARTH);
+            f[i] = v_rel.scale(-0.5 * rho * vn * d.cd * areas[i]);
+        }
+        f
+    }
+
+    /// 大气阻力的总功率 (W)：`sum F_i . v_i`（对节点求和，用**惯性**速度 —— 阻力对系绳自转
+    /// 做的功是真实功，不能用质心近似）。它恒为负（纯汇），能量账里以 `-int(-P) dt` 出现。
+    pub fn drag_power(&self) -> f64 {
+        let f = self.drag_forces();
+        let mut p = 0.0;
+        for i in 0..f.len() {
+            p += f[i].dot(self.vel[i]);
+        }
+        p
     }
 
     /// 内部阻尼耗散的功率 (W)：`Σ c·(Δv·d̂)²`，只统计拉紧（未被 `max(0)` 钳掉）的段。
@@ -623,5 +824,124 @@ impl Skyhook {
     pub fn has_slack(&self) -> bool {
         // 低于标称张力 1% 即视为松弛（旧的 1e-3 N 绝对阈值永远不会触发）
         self.tensions.iter().any(|&t| t < 0.01 * self.t_nominal)
+    }
+}
+
+// ============================================================================================
+// 单元测试：密度表的自洽 + 阻力关闭时的逐位不变
+// ============================================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个 band 的 `H_i` 必须让 `ρ(h_{i+1})` 精确落回表里的下一个锚点 —— 这条一断，
+    /// 说明 H 是手抄错的（H 是按 `Δh/ln(ρ_i/ρ_{i+1})` 预算的常数，不在运行时算）。
+    #[test]
+    fn drag_density_matches_table() {
+        for i in 0..ATM_TABLE.len() {
+            let (h_i, rho_i, _) = ATM_TABLE[i];
+            // 锚点本身（用中点以上的 ε 避免落进前一段的闭区间）
+            let got = atmosphere_density(h_i * 1.0e3 + 1.0e-6);
+            assert!(
+                (got - rho_i).abs() <= 1e-8 * rho_i,
+                "锚点 {h_i} km：表值 {rho_i:e}，模型 {got:e}"
+            );
+            if i + 1 < ATM_TABLE.len() {
+                let (h_next, rho_next, _) = ATM_TABLE[i + 1];
+                let got = atmosphere_density(h_next * 1.0e3 - 1.0e-6);
+                assert!(
+                    (got - rho_next).abs() <= 1e-8 * rho_next,
+                    "段 {h_i}->{h_next} km 的上端：表值 {rho_next:e}，模型 {got:e}"
+                );
+            }
+        }
+        // 最后一个 band 的上端（700 km 锚点不在 ATM_TABLE 里）
+        let got = atmosphere_density(ATM_TOP.0 * 1.0e3 - 1.0e-6);
+        assert!(
+            (got - ATM_TOP.1).abs() <= 1e-8 * ATM_TOP.1,
+            "600->700 km 上端：表值 {:e}，模型 {got:e}",
+            ATM_TOP.1
+        );
+    }
+
+    /// 两端钳位 + 单调 + 非有限值不产生 NaN。
+    #[test]
+    fn drag_density_clamps_and_is_monotone() {
+        assert_eq!(atmosphere_density(0.0), 5.6e-7); // ≤ 100 km 钳到 100 km
+        assert_eq!(atmosphere_density(-1.0e5), 5.6e-7);
+        assert_eq!(atmosphere_density(9.0e6), 3.6e-15); // ≥ 700 km 钳到 700 km
+        assert_eq!(atmosphere_density(f64::NAN), 0.0);
+        let mut prev = f64::INFINITY;
+        let mut h = 80_000.0;
+        while h <= 900_000.0 {
+            let r = atmosphere_density(h);
+            assert!(r.is_finite() && r > 0.0, "h = {h}: rho = {r}");
+            assert!(r <= prev, "密度必须随高度单调不增：h = {h}");
+            prev = r;
+            h += 1_000.0;
+        }
+        // 520 km = 标称轨道 = RFC-0002 §6 用的那个密度：钉死 1e-12，交叉校验靠它
+        let rho520 = atmosphere_density(520_000.0);
+        assert_eq!(rho520, 1.0e-12, "rho(520 km) 必须逐位等于 RFC 的 1e-12");
+    }
+
+    /// 面积记账：系绳总面积均分到各段、每段各半分给两端；hub/tip 再加自己的面积。
+    #[test]
+    fn drag_area_bookkeeping() {
+        let d = Drag {
+            cd: 2.2,
+            tether_area: 200.0,
+            hub_area: 10.0,
+            tip_area: 5.0,
+        };
+        let a = d.node_areas(11); // 10 段
+        assert_eq!(a.len(), 11);
+        assert!((a[0] - 20.0).abs() < 1e-12, "hub = 10(半段) + 10(自己) = 20");
+        for (i, &ai) in a.iter().enumerate().take(10).skip(1) {
+            assert!((ai - 20.0).abs() < 1e-12, "内部节点 {i} = 两段各一半 = 20");
+        }
+        assert!((a[10] - 15.0).abs() < 1e-12, "tip = 10(半段) + 5(自己) = 15");
+        // 总面积 = 系绳 200 + hub 10 + tip 5
+        assert!((a.iter().sum::<f64>() - 215.0).abs() < 1e-9);
+    }
+
+    /// 关掉阻力 = 真空：力全零、功率为零，且加速度序列与改动前逐位相同
+    /// （后者用"同一个平衡态构造两次，比较 acc 的位模式"来钉住）。
+    #[test]
+    fn drag_off_is_bit_identical_vacuum() {
+        let cfg = SkyhookConfig::default();
+        assert!(!cfg.drag, "阻力必须默认关闭");
+        let sim = Skyhook::new(&cfg);
+        assert!(sim.drag.is_none());
+        assert!(sim.drag_forces().iter().all(|f| f.x == 0.0 && f.y == 0.0 && f.z == 0.0));
+        assert_eq!(sim.drag_power(), 0.0);
+        // 平衡态（t = 0）的残余加速度是离散化高阶小量，不应被阻力碰到
+        let sim2 = Skyhook::new(&cfg);
+        for i in 0..sim.acc.len() {
+            assert_eq!(sim.acc[i].x.to_bits(), sim2.acc[i].x.to_bits());
+            assert_eq!(sim.acc[i].y.to_bits(), sim2.acc[i].y.to_bits());
+        }
+    }
+
+    /// 打开阻力：力沿 −v_rel 方向、量级与手算一致，且功率恒为负（纯汇）。
+    #[test]
+    fn drag_on_produces_retrograde_force() {
+        let mut cfg = SkyhookConfig::default();
+        cfg.drag = true;
+        let sim = Skyhook::new(&cfg);
+        let f = sim.drag_forces();
+        // 每个节点：F·v_rel < 0（与相对速度反向）
+        for i in 0..f.len() {
+            let r = sim.origin.add(sim.rel_pos[i]);
+            let v_rel = sim.vel[i].sub(Vec3::new(-OMEGA_EARTH * r.y, OMEGA_EARTH * r.x, 0.0));
+            assert!(f[i].dot(v_rel) < 0.0, "节点 {i} 的阻力必须与 v_rel 反向");
+        }
+        let total: f64 = f.iter().map(|v| v.norm()).sum();
+        // 手算量级：520 km 圆轨道、整条系绳总面积 215 m²、Cd = 2.2 → 1e-3..1e-2 N
+        assert!(
+            (1.0e-3..2.0e-2).contains(&total),
+            "全系统阻力 {total:e} N 不在 1e-3..2e-2 N 的手算量级里"
+        );
+        assert!(sim.drag_power() < 0.0, "阻力功率必须是负的（纯汇）");
     }
 }

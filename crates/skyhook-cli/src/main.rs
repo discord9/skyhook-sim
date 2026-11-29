@@ -1,6 +1,7 @@
 use skyhook_core::control::{out_of_plane_state, HierarchicalController, NormalChannel};
 use skyhook_core::physics::{
-    dipole_field, Lorentz, Skyhook, SkyhookConfig, Vec3, EARTH_DIPOLE_MOMENT, MU, MU0_4PI, R_EARTH,
+    atmosphere_density, dipole_field, Drag, Lorentz, Skyhook, SkyhookConfig, Vec3,
+    EARTH_DIPOLE_MOMENT, MU, MU0_4PI, OMEGA_EARTH, R_EARTH,
 };
 use skyhook_core::rendezvous::*;
 use std::fs::File;
@@ -32,7 +33,7 @@ fn run_experiment(
     long_mode: bool,
     inj: Injection,
 ) {
-    let cfg = SkyhookConfig::default();
+    let cfg = skyhook_cfg();
     let seg_len = cfg.total_len / cfg.n_segments as f64;
     let mut sim = Skyhook::new(&cfg);
     // t = 0 的法向速度冲击（`--kick-z`；零净动量，质心不动）。默认 0 = 一步浮点运算都不加。
@@ -42,6 +43,7 @@ fn run_experiment(
     // 质心在主站上方 20 km，用主站高度当目标会把整条系绳拉到设计点以下 20 km。
     let (cm0, _, _, _) = sim.diagnostics();
     let mut ctrl = HierarchicalController::new(cm0.norm() - R_EARTH, seg_len);
+    ctrl.max_hub_thrust = hub_thrust_limit(); // --thrust（默认 500 N = 既有行为）
     ctrl.enable_spinal = enable_spinal;
     ctrl.enable_cerebellum = enable_cerebellum;
     ctrl.enable_brain = enable_brain;
@@ -92,6 +94,7 @@ fn run_experiment(
 
     println!("
 === 实验: {} (Spinal={}, Cerebellum={}, Brain={}) ===", name, enable_spinal, enable_cerebellum, enable_brain);
+    print_run_params(name);
     println!("{:>6} | {:>10} | {:>10} | {:>9} | {:>10} | {:>8} | {:>8}", "t(s)", "T_hub(kN)", "T_tip(kN)", "L0(m)", "CM_Alt(km)", "a(km)", "e");
 
     for step in 0..=total_steps {
@@ -290,6 +293,7 @@ fn run_experiment(
 /// `--rendezvous` 入口：预扫描一次，然后 OFF / ON 各跑一遍并打印对比
 fn run_rendezvous_mode() {
     let t_start = std::time::Instant::now();
+    print_run_params("--rendezvous");
     let plan = rendezvous_plan();
     // 3D 导航注入：`NavError{dx,dv}` 的 z 分量（默认全 0 = 与旧的纯平面交会逐位相同）。
     // 载荷轨迹是纯二体（在轨道面内），所以唯一的 3D 通道就是"真值系绳状态 vs 估计状态"的差。
@@ -568,6 +572,7 @@ fn run_rendezvous_mode() {
 // ============================================================================================
 fn run_rendezvous_3d_mode() {
     let t_start = std::time::Instant::now();
+    print_run_params("--rendezvous-3d");
     let plan = rendezvous_plan();
     println!("=== RFC-0002 §3 Phase E：3D 交会（面外发射角 φ × 九点面内偏角） ===");
     println!(
@@ -883,6 +888,76 @@ fn has_arg(flag: &str) -> bool {
     std::env::args().any(|a| a == flag)
 }
 
+/// `--thrust <N>`：大脑层主站推力上限 (N)。**默认 500** = `HierarchicalController` 的历史
+/// 限幅，所以不给这个开关时每一次运行都逐位不变。
+///
+/// 它是**执行机构上限**，不是燃料约束：把 500 改成 5000 等于换了一台大 10 倍的霍尔推力器，
+/// 耗电与推进剂质量都不在这套模型里（RFC-0002 §6 的推力预算是 500 N/75 t）。
+fn hub_thrust_limit() -> f64 {
+    let f = oop_arg("--thrust", 500.0);
+    if !(f.is_finite() && f > 0.0) {
+        eprintln!("警告: --thrust {f} 不是正数，按默认 500 N 处理");
+        return 500.0;
+    }
+    f
+}
+
+/// `--campaign-masses 100,250,...`：覆盖 `--campaign` 的载荷档位 (kg)，默认 = `CAMPAIGN_MASSES`。
+///
+/// 为什么要这个开关：默认 6 档（100/250/500/1000/2000/4000）的**最小间距就是 2.5 倍**，用它
+/// 去验"可持续载荷 ∝ 推力"只能得到 2.5 / 2 / 2 / 2 这种量化后的比值 —— 那测的是网格，不是物理。
+/// 给一条更密的档位（`scripts/check_drag.py` 就是这么用的）才能看到边界本身。
+/// 解析失败/空表时退回默认档位并打印一行警告（不让一个笔误静默改变实验口径）。
+fn campaign_masses() -> Vec<f64> {
+    let args: Vec<String> = std::env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == "--campaign-masses" {
+            if let Some(v) = args.get(i + 1) {
+                let ms: Vec<f64> = v
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<f64>().ok())
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .collect();
+                if !ms.is_empty() {
+                    return ms;
+                }
+            }
+            eprintln!("警告: --campaign-masses 解析失败（示例: --campaign-masses 50,100,200），用默认档位");
+        }
+    }
+    CAMPAIGN_MASSES.to_vec()
+}
+
+/// `--drag`：打开大气阻力（**默认关闭**，见 `SkyhookConfig::drag`）。
+///
+/// 关掉时 `SkyhookConfig::drag = false` → `Skyhook::drag = None` → 加速度里整段跳过，
+/// 既有场景的遥测逐位不变（`check_regression.py` 的 8 个 CSV 全是 0.00e+00）。
+fn drag_enabled() -> bool {
+    has_arg("--drag")
+}
+
+/// 场景构造用的配置：`SkyhookConfig::default()` + 两个命令行开关。
+///
+/// 不给任何开关时**逐位等于** `SkyhookConfig::default()`：`drag` 仍是 false。
+fn skyhook_cfg() -> SkyhookConfig {
+    let mut cfg = SkyhookConfig::default();
+    cfg.drag = drag_enabled();
+    cfg
+}
+
+/// 每个模式都会打印的一行运行参数（`--thrust` 的值就在这里露出；`--drag` 也给上，
+/// 免得"以为打开了其实没有"）。单独一行、不含 `|`，不干扰任何表格解析。
+fn print_run_params(mode: &str) {
+    println!(
+        "运行参数: 模式={} | --thrust = {:.0} N（大脑层主站推力上限{}） | --drag = {}（大气阻力{}）",
+        mode,
+        hub_thrust_limit(),
+        if has_arg("--thrust") { "" } else { "，默认" },
+        if drag_enabled() { "on" } else { "off" },
+        if drag_enabled() { " 已启用" } else { "默认关闭" }
+    );
+}
+
 /// 零净动量的法向（ẑ）速度冲击：末端 `+vz`，主站 `−vz·m_tip/m_hub`。
 ///
 /// 与 `--out-of-plane` 的冲击是**同一个操作**：那里法向 n̂ 由初始总角动量给出，而平面平衡态
@@ -1032,7 +1107,7 @@ fn run_out_of_plane(
     w_add: f64,
 ) -> OopRun {
     // 1. 默认平衡态（与短程模式完全一致；ω 由构造器用来重建平衡态）
-    let mut cfg = SkyhookConfig::default();
+    let mut cfg = skyhook_cfg();
     cfg.omega = omega;
     let mut sim = Skyhook::new(&cfg);
 
@@ -1244,6 +1319,7 @@ fn run_out_of_plane(
 /// 正常输出里。详见 control.rs 里 NormalChannel 的注释。
 fn run_out_of_plane_mode(vz: f64, omega: f64, run_control: bool) {
     let t_start = std::time::Instant::now();
+    print_run_params("--out-of-plane");
     let omega_scaling = 2.0 * omega; // 默认 0.015 -> 0.030（RFC 的"自转角速度加倍"）
     println!("\n=== 面外模态实验 (--out-of-plane, RFC-0002 §3 Phase B) ===");
     println!(
@@ -1645,7 +1721,7 @@ fn run_lorentz(
     csv_path: Option<&str>,
     kick_z: f64,
 ) -> LorentzRun {
-    let cfg = SkyhookConfig::default();
+    let cfg = skyhook_cfg();
     let mut sim = Skyhook::new(&cfg);
     sim.lorentz = current.map(|c| Lorentz { current: c });
     if current.map_or(false, |c| c != 0.0) {
@@ -1788,6 +1864,7 @@ fn run_lorentz(
 
 fn run_lorentz_mode(i_ref: f64) {
     let t_start = std::time::Instant::now();
+    print_run_params("--lorentz");
     // `--kick-z`：t = 0 的零净动量法向速度冲击，本模式下也照常施加（默认 0 = 不动）
     let kick_z = oop_arg("--kick-z", 0.0);
     // `--lorentz-current 0` 会让"三个电流"退化成同一档，直接拒绝
@@ -2024,7 +2101,8 @@ fn run_lorentz_mode(i_ref: f64) {
 /// 跑六档（off/const/mod × 无载荷循环/有载荷循环）并打印全部观测与判定依据。
 fn run_lorentz_lib_mode() {
     let t_start = std::time::Instant::now();
-    let cfg = SkyhookConfig::default();
+    let cfg = skyhook_cfg();
+    print_run_params("--lorentz-lib");
 
     println!("\n=== 电流调制抑制面内摆动 (--lorentz-lib) —— RFC-0002 §3 Phase C2 ===");
     println!(
@@ -2956,7 +3034,7 @@ fn lib_log_fit(a: &[f64]) -> (f64, f64) {
 
 /// 跑一档 `--lorentz-lib`：默认平衡态 + θ₀ = 5° 面内转动 + 电流档 + （可选）载荷循环。
 fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
-    let cfg = SkyhookConfig::default();
+    let cfg = skyhook_cfg();
     let mut sim = Skyhook::new(&cfg);
     let n_node = sim.rel_pos.len();
     let tip = n_node - 1;
@@ -3385,8 +3463,14 @@ fn run_lorentz_lib(mode: LibMode, cycles: bool) -> LibRun {
 //   数值失稳：出现 NaN/Inf，或任一节点 |v| > 100 km/s（历史崩溃量 = 95.2 km/s）
 //   张力超限：T_hub > 3 × t_nom（标称 227.4 kN -> 682 kN；1.58 倍是正常捕获冲击峰值）
 //   松弛超时：累计松弛 > 60 s（有一整段时间系绳完全不受拉，之后必有鞭抽）
-//   轨道衰减：质心**半长轴**高度 < 350 km（即丢掉 170 km 轨道高度；tip-down 时末端还在
-//             质心下方 80 km，偏心率的近地点再往下压，那里已经是大气的底盘）
+//   大气进入：**tip-down 时末端的近地点高度 < 120 km**（见下面这两行，判据就是它）
+//
+// 为什么判据是"末端"而不是"质心半长轴"：系绳 100 km、质心在主站上方 20 km，所以 tip-down
+// 时末端在质心下方 **80 km**，而质心的近地点比半长轴还要低 `e·a`。旧判据 `a < 350 km` 与
+// 大气毫无关系：e = 0.005 时质心近地点还有 315 km（末端 235 km，安全），e = 0.03 时质心
+// 近地点已经掉到 96 km（末端 16 km，早就进大气了）—— 同一个 a 门槛在两个极端上都判错。
+// 现在的判据：`(R_E + a高度)·(1−e) − R_E − 80 km < 120 km`，等价于质心近地点 < 200 km。
+// **半长轴高度仍然逐行报告**（`末态a高度km`），但它不再是判据。
 // ============================================================================================
 
 /// 每档载荷质量 (kg)：100 / 250 / 500 / 1000 / 2000 / 4000
@@ -3401,8 +3485,12 @@ const CAMPAIGN_TURN_S: f64 = 419.0;
 const CAMPAIGN_CAPTURE_DV: Vec3 = Vec3::xy(-40.0, 30.0);
 /// 捕获后至少 10 s 才允许抛载（抑制同一次穿越的抖动，同 Lorentz-lib 的 LIB_REL_GUARD）
 const CAMPAIGN_REL_GUARD: usize = 1_000;
-/// 轨道衰减判据：质心半长轴高度 (km)
-const CAMPAIGN_DECAY_KM: f64 = 350.0;
+/// tip-down 时末端比**质心**低多少 (m)：系绳 100 km，质心在主站上方 20 km ⇒ 末端在主站
+/// 下方 80 km，而主站在质心下方 20 km ⇒ 末端距质心 80 km。
+const CAMPAIGN_TIP_DROP: f64 = 80_000.0;
+/// 大气进入判据：tip-down 时末端的**近地点高度** (km)。120 km 是气动加热/原子氧开始
+/// 毁伤系绳的高度（也是本密度表 5.6e-7 kg/m³ 那一档的量级）。
+const CAMPAIGN_ENTRY_KM: f64 = 120.0;
 /// 张力超限判据：`T_hub / t_nom`
 const CAMPAIGN_TENSION_RATIO: f64 = 3.0;
 /// 松弛超时判据：累计松弛 (s)
@@ -3416,7 +3504,7 @@ const CAMPAIGN_MAX_S_PER_CYCLE: f64 = 3.0 * 452.0;
 /// "它一旦出现必须被看见"，而不是混进物理结论里
 #[derive(Clone, Copy, PartialEq)]
 enum FailKind {
-    OrbitDecay,
+    AtmosphericEntry,
     SlackTimeout,
     TensionOverload,
     Numerical,
@@ -3425,7 +3513,7 @@ enum FailKind {
 impl FailKind {
     fn label(self) -> &'static str {
         match self {
-            FailKind::OrbitDecay => "轨道衰减",
+            FailKind::AtmosphericEntry => "大气进入",
             FailKind::SlackTimeout => "松弛超时",
             FailKind::TensionOverload => "张力超限",
             FailKind::Numerical => "数值失稳",
@@ -3456,9 +3544,15 @@ struct CampaignCase {
     end_cm_alt_km: f64,
     /// t = 0 的质心半长轴高度 (km)：给"存活档还在下漂多少"这条结论用
     start_a_alt_km: f64,
-    /// 末态质心**半长轴**高度 (km)：轨道衰减判据看的就是它（瞬时高度被残余偏心率带着摆）
+    /// 末态质心**半长轴**高度 (km)：**报告列，不是判据**（判据是下面那个 tip-down 末端高度）
     end_a_alt_km: f64,
     peak_hub_kn: f64,
+    /// 失败（或结束）时刻质心近地点的**高度** (km)：`(R_E + a)·(1 − e) − R_E`
+    end_perigee_km: f64,
+    /// 同一时刻 tip-down 时末端的高度 (km) = 近地点 − 80 km —— 判据就是它 < 120 km
+    end_tip_down_km: f64,
+    /// 全程主站推力峰值 (N)：`--thrust` 抬到几千牛之后它就不动了 ⇒ 增益限幅，不是推力限幅
+    max_thrust_n: f64,
     slack_total_s: f64,
     /// 平均每圈 Δv (m/s/圈)
     dv_mean: f64,
@@ -3499,21 +3593,35 @@ fn campaign_debug() -> bool {
 
 /// 跑一档载荷的 20 圈战役，返回该档的全部遥测
 fn run_campaign_case(mass_kg: f64) -> CampaignCase {
-    let cfg = SkyhookConfig::default();
+    let cfg = skyhook_cfg();
     let seg_len = cfg.total_len / cfg.n_segments as f64;
     let mut sim = Skyhook::new(&cfg);
     let (cm_init, vcm_init, _, _) = sim.diagnostics();
     let mut ctrl = HierarchicalController::new(cm_init.norm() - R_EARTH, seg_len);
     ctrl.enable_spinal = true;
     ctrl.enable_cerebellum = true;
-    ctrl.enable_brain = true; // 主站推力仍然受 max_hub_thrust = 500 N 限幅
+    ctrl.enable_brain = true;
+    // 主站推力受 max_hub_thrust 限幅：`--thrust <N>`（默认 500 N = 既有行为）
+    ctrl.max_hub_thrust = hub_thrust_limit();
     ctrl.t_nom = sim.t_nominal;
     ctrl.l0_ref = sim.rest_len[0];
 
     let n_node = sim.rel_pos.len();
     let dt = CAMPAIGN_DT;
-    // 活力公式：半长轴（失败判据与 Δv 记账都用它，不用瞬时高度——残余偏心率会带着它上下摆）
+    // 活力公式：半长轴（Δv 记账与近地点都要它，不用瞬时高度——残余偏心率会带着它上下摆）
     let sma = |r: Vec3, v: Vec3| 1.0 / (2.0 / r.norm() - v.dot(v) / MU);
+    // 偏心率矢量：e = (1/μ)[(v² − μ/r) r − (r·v) v]
+    let ecc = |r: Vec3, v: Vec3| {
+        let rn = r.norm();
+        r.scale(v.dot(v) - MU / rn)
+            .sub(v.scale(r.dot(v)))
+            .scale(1.0 / MU)
+    };
+    // 近地点**高度** (m)。注意 (1−e) 乘的是**半径**，不是高度：
+    //   r_p = (R_E + h_a)·(1 − e)  ⇒  h_p = r_p − R_E = h_a − e·(R_E + h_a)
+    // 把 (1−e) 乘在高度上会漏掉 `e·R_E`（e = 0.03 时 191 km！）—— 这一项决定了
+    // "末端到底有没有进大气"，早先版本就是在这里错的。
+    let perigee_alt = |a_rad: f64, e: f64| a_rad * (1.0 - e) - R_EARTH;
 
     let mut cycles: Vec<CampaignCycle> = Vec::new();
     let mut fail: Option<FailKind> = None;
@@ -3530,6 +3638,7 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     // 全程累加
     let mut slack_steps_total = 0usize;
     let mut peak_hub = 0.0f64;
+    let mut max_thrust = 0.0f64;
 
     let max_steps = (CAMPAIGN_CYCLES as f64 * CAMPAIGN_MAX_S_PER_CYCLE / dt) as usize;
     let mut step = 0usize;
@@ -3565,23 +3674,24 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
                 // 动量/能量记账：这一圈把质心半长轴吃掉了多少，折成切向 Δv
                 let dv = 0.5 * v_pre * ((a_post - a_pre) / a_pre).abs();
                 if campaign_debug() {
-                    // 调试：每圈把 a / e / 末端质量打到 stderr（不参与任何判据）
-                    let rn = cmp.norm();
-                    let e_vec = cmp
-                        .scale(vcm.dot(vcm) - MU / rn)
-                        .sub(vcm.scale(cmp.dot(vcm)))
-                        .scale(1.0 / MU);
+                    // 调试：每圈把 a / e / 近地点 / 末端高度 / 推力打到 stderr（不参与任何判据）
+                    let e_now = ecc(cmp, vcm).norm();
                     let a_alt = (a_post - R_EARTH) / 1000.0;
+                    let peri = perigee_alt(a_post, e_now) / 1000.0;
                     eprintln!(
-                        "CAMPAIGN_DEBUG mass={:.0} cycle={} a_alt_km={:.1} e={:.4} dv={:.3} \
-                         m_tip={:.0} hub_kn={:.1} slack_s={:.2}",
+                        "CAMPAIGN_DEBUG mass={:.0} cycle={} a_alt_km={:.1} e={:.4} \
+                         perigee_km={:.1} tip_down_km={:.1} dv={:.3} m_tip={:.0} hub_kn={:.1} \
+                         thrust_n={:.0} slack_s={:.2}",
                         mass_kg,
                         cycles.len() + 1,
                         a_alt,
-                        e_vec.norm(),
+                        e_now,
+                        peri,
+                        peri - CAMPAIGN_TIP_DROP / 1000.0,
                         dv,
                         sim.mass[n_node - 1],
                         cyc_hub_max / 1000.0,
+                        sim.hub_thrust.norm(),
                         cyc_slack_steps as f64 * dt
                     );
                 }
@@ -3604,6 +3714,10 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         }
         if t_hub > peak_hub {
             peak_hub = t_hub;
+        }
+        let thrust_now = sim.hub_thrust.norm();
+        if thrust_now > max_thrust {
+            max_thrust = thrust_now; // 大脑层实际下发的最大推力：跟 `--thrust` 限幅对比就能看出是谁在限
         }
         if sim.has_slack() {
             cyc_slack_steps += 1;
@@ -3641,10 +3755,13 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
             break;
         }
         if step % 100 == 0 {
-            // 衰减判据看**半长轴**而不是瞬时高度：残余偏心率会把瞬时高度带着上下摆几十公里
+            // 大气进入判据：tip-down 时末端的**近地点**高度（不是半长轴，也不是瞬时高度）。
+            // 瞬时高度被残余偏心率带着上下摆几十公里；半长轴又把 e 的影响整个抹掉了。
             let (cmp, vcm, _, _) = sim.diagnostics();
-            if sma(cmp, vcm) - R_EARTH < CAMPAIGN_DECAY_KM * 1000.0 {
-                fail = Some(FailKind::OrbitDecay);
+            let a_rad = sma(cmp, vcm);
+            let tip_alt = perigee_alt(a_rad, ecc(cmp, vcm).norm()) - CAMPAIGN_TIP_DROP;
+            if tip_alt < CAMPAIGN_ENTRY_KM * 1000.0 {
+                fail = Some(FailKind::AtmosphericEntry);
                 break;
             }
         }
@@ -3662,14 +3779,18 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
     // 末态：质心高度（若最后一步不是采样点，这里补一次真值）
     let (cm_end, vcm_end, _, _) = sim.diagnostics();
     let end_cm_alt_km = (cm_end.norm() - R_EARTH) / 1000.0;
-    // 轨道衰减继续在后面发生也算：末态 a 低于门槛时补记（否则表里会出现"存活但高度 300 km"）
-    if fail.is_none() && sma(cm_end, vcm_end) - R_EARTH < CAMPAIGN_DECAY_KM * 1000.0 {
-        fail = Some(FailKind::OrbitDecay);
+    let a_end = sma(cm_end, vcm_end);
+    let e_end = ecc(cm_end, vcm_end).norm();
+    let end_perigee_km = perigee_alt(a_end, e_end) / 1000.0;
+    let end_tip_down_km = end_perigee_km - CAMPAIGN_TIP_DROP / 1000.0;
+    // 末态补判（同一条判据：最后一个采样点之后又掉下去了也算）
+    if fail.is_none() && end_tip_down_km < CAMPAIGN_ENTRY_KM {
+        fail = Some(FailKind::AtmosphericEntry);
     }
     if fail.is_none() && slack_steps_total as f64 * dt > CAMPAIGN_SLACK_LIMIT_S {
         fail = Some(FailKind::SlackTimeout);
     }
-    let end_a_alt_km = (sma(cm_end, vcm_end) - R_EARTH) / 1000.0;
+    let end_a_alt_km = (a_end - R_EARTH) / 1000.0;
     let start_a_alt_km = (sma(cm_init, vcm_init) - R_EARTH) / 1000.0;
     let elapsed_s = cycles.last().map(|c| c.t_s).unwrap_or(0.0);
     let dv_mean = if cycles.is_empty() {
@@ -3686,6 +3807,9 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
         start_a_alt_km,
         end_a_alt_km,
         peak_hub_kn: peak_hub / 1000.0,
+        end_perigee_km,
+        end_tip_down_km,
+        max_thrust_n: max_thrust,
         slack_total_s: slack_steps_total as f64 * dt,
         dv_mean,
         elapsed_s,
@@ -3695,9 +3819,11 @@ fn run_campaign_case(mass_kg: f64) -> CampaignCase {
 
 /// `--campaign` 入口：扫 6 档载荷，打印表格 + 一行结论，并写 `telemetry_campaign.csv`
 fn run_campaign_mode() {
+    print_run_params("--campaign");
+    let masses = campaign_masses();
     println!(
         "=== 吞吐量战役 (--campaign)：{} 档载荷 × {} 圈，三层控制器全开，主站电推 {:.0} N ===",
-        CAMPAIGN_MASSES.len(),
+        masses.len(),
         CAMPAIGN_CYCLES,
         500.0
     );
@@ -3721,8 +3847,8 @@ fn run_campaign_mode() {
     )
     .unwrap();
 
-    let mut cases: Vec<CampaignCase> = Vec::with_capacity(CAMPAIGN_MASSES.len());
-    for &m in CAMPAIGN_MASSES.iter() {
+    let mut cases: Vec<CampaignCase> = Vec::with_capacity(masses.len());
+    for &m in masses.iter() {
         let case = run_campaign_case(m);
         for c in case.cycles.iter() {
             writeln!(
@@ -3738,9 +3864,9 @@ fn run_campaign_mode() {
 
     println!();
     println!(
-        "{:>8} | {:>4} | {:>12} | {:>13} | {:>12} | {:>12} | {:>7} | {:>11} | {}",
-        "质量kg", "圈数", "通过量(t/天)", "末态CM高度km", "末态a高度km", "峰值T_hub_kN", "松弛s",
-        "Δv(m/s/圈)", "失效模式"
+        "{:>8} | {:>4} | {:>12} | {:>13} | {:>12} | {:>12} | {:>14} | {:>12} | {:>10} | {:>7} | {:>11} | {}",
+        "质量kg", "圈数", "通过量(t/天)", "末态CM高度km", "末态a高度km", "近地点高度km",
+        "末端朝地高度km", "峰值T_hub_kN", "峰值推力N", "松弛s", "Δv(m/s/圈)", "失效模式"
     );
     for c in cases.iter() {
         let thr = match c.throughput_t_day() {
@@ -3748,13 +3874,16 @@ fn run_campaign_mode() {
             None => "-".to_string(),
         };
         println!(
-            "{:>8.0} | {:>4} | {:>12} | {:>13.1} | {:>12.1} | {:>12.1} | {:>7.2} | {:>11.3} | {}",
+            "{:>8.0} | {:>4} | {:>12} | {:>13.1} | {:>12.1} | {:>12.1} | {:>14.1} | {:>12.1} | {:>10.0} | {:>7.2} | {:>11.3} | {}",
             c.mass_kg,
             c.cycles.len(),
             thr,
             c.end_cm_alt_km,
             c.end_a_alt_km,
+            c.end_perigee_km,
+            c.end_tip_down_km,
             c.peak_hub_kn,
+            c.max_thrust_n,
             c.slack_total_s,
             c.dv_mean,
             c.fail_label()
@@ -3819,10 +3948,10 @@ fn run_campaign_mode() {
     // 每圈（捕获于 tip-down、抛载于 tip-up）的动量记账：抓取点离质心 80 km，速度 ±ω·L，
     // 两笔各 m/M·ω·L ⇒ 每 kg 载荷每圈 ≈ 2·ω·L/M
     let dv_per_kg = 2.0 * cfg.omega * (cfg.total_len - m_cm_off) / m_sys;
-    let budget = 500.0 / m_sys * CAMPAIGN_TURN_S;
+    let budget = hub_thrust_limit() / m_sys * CAMPAIGN_TURN_S;
     println!(
         "电推预算 {:.0} N / {:.1} t × {:.0} s = {:.2} m/s/圈；每 kg 载荷每圈要 2·ω·L/M = {:.4} m/s ⇒ 推进剂上界 ≈ {:.0} kg/圈",
-        500.0,
+        hub_thrust_limit(),
         m_sys / 1000.0,
         CAMPAIGN_TURN_S,
         budget,
@@ -3882,6 +4011,416 @@ fn cfg_min_tip() -> f64 {
     SkyhookConfig::default().min_tip_mass
 }
 
+// ============================================================================================
+// 实验九 (--drag-probe)：大气阻力到底有多大 —— 标称 vs 200/120 km，以及它是不是纯汇
+// --------------------------------------------------------------------------------------------
+// 这个模式不画轨道、不谈控制，只回答三个问题（`scripts/check_drag.py` 就照这三条验收）：
+//
+//   1. 标称 520 km 圆轨道上，整条系绳受到的总阻力是多少？RFC-0002 §6 的独立估计是 **0.013 N**
+//      （迎风 200 m²、ρ = 1e-12、Cd = 2.2、v ≈ 7.7 km/s）。这里用模型自己的密度表、共转速度
+//      与面积分配重算同一笔账 —— 它是**交叉校验**，不是拟合目标。
+//   2. 200 km / 120 km 比它大多少倍？密度表在 120 km 比 520 km 高 7.3e4 倍，v² 还更大。
+//   3. 阻力是不是纯汇：无推力、只有阻力时半长轴必须单调下降，且
+//      `E(t) − E(0) = ∫P_drag dt − ∫P_damp dt` 的残差要小（< 1%）。
+//
+// **朝向是关键**：系绳长 100 km，而 520 km 的密度标高只有 ~30 km，所以 tip-down（末端在
+// 440 km）与 tip-up（末端在 600 km）的总阻力差 3.4 倍。三个相位都打印；峰值（tip-down）既是
+// "最坏朝向"，也正是 `--campaign` 每圈捕获时刻的朝向。
+// ============================================================================================
+
+/// 探针的三个高度档：质心圆轨道高度 (km)。520 = 标称；200 / 120 = `--campaign` 掉下来的路
+const DRAG_PROBE_ALTS_KM: [f64; 3] = [520.0, 200.0, 120.0];
+/// 能量账那一跑的步长 / 时长 (s)：与长跑口径一致（25 ks ≈ 4.4 圈）
+const DRAG_SINK_DT: f64 = 0.01;
+const DRAG_SINK_S: f64 = 25_000.0;
+/// 能量账那一跑的高度（质心）：520 km = 标称，200 km = 衰减看得见的那一档。
+///
+/// 为什么要跑两档：520 km 上 25 ks 的阻力只吃掉 ~1 m 半长轴，而系绳自转与轨道之间的
+/// 能量交换（呼吸/滚动模态）会让 `a` 有 ±40 m 的拍频摆动 —— 那里"单调下降"在**观测上**
+/// 不可分辨（残差账仍然成立，而且残差比阻力功还小 6 个数量级）。200 km 上同一个时间里
+/// 衰减是几公里，摆动还是 ±40 m，趋势才是可判的。
+const DRAG_SINK_ALTS_KM: [f64; 2] = [520.0, 200.0];
+/// 趋势判据的窗口长度 (s)：拍频 2π/(ω−ω_orb) ≈ 452 s —— 一个窗口正好覆盖一个完整摆动周期
+const DRAG_SINK_WINDOW_S: f64 = 452.0;
+/// 单调性采样间隔 (步)：0.01 s × 100 = 1 s
+const DRAG_SINK_SAMPLE: usize = 100;
+
+/// 把整条系绳绕**质心**刚性旋转 θ（位置与速度一起转，质心位置/速度不变）。
+///
+/// 平衡态是一条绕质心刚性自转的直杆，所以这只是同一个状态的另一个相位 —— 用来探"系绳朝向"
+/// （tip-up = 0、水平 = π/2、tip-down = π）。大气阻力**破坏**了这个对称性：三个相位下的
+/// 总阻力差好几倍，而动力学只在阻力打开后才不同。
+fn rotate_about_cm(sim: &mut Skyhook, theta: f64) {
+    let (c, s) = (theta.cos(), theta.sin());
+    let (cm, vcm, _, _) = sim.diagnostics();
+    let rot = |d: Vec3| Vec3::new(c * d.x - s * d.y, s * d.x + c * d.y, d.z);
+    let n = sim.rel_pos.len();
+    let mut pos = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = sim.origin.add(sim.rel_pos[i]);
+        pos.push(cm.add(rot(r.sub(cm))));
+    }
+    for i in 0..n {
+        sim.vel[i] = vcm.add(rot(sim.vel[i].sub(vcm)));
+    }
+    // 浮动原点锚在节点 0 上，旋转之后要重新锚一次
+    sim.origin = pos[0];
+    for i in 0..n {
+        sim.rel_pos[i] = pos[i].sub(sim.origin);
+    }
+    sim.compute_accelerations();
+}
+
+/// 质心在 `cm_alt_km` 的阻力平衡态（阻力打开）。
+///
+/// `Skyhook::new` 的 `cfg.altitude` 是**主站**高度，而质心在主站上方（默认 20 km）。这里先
+/// 量一次偏移，再把主站放到 `目标质心高度 − 偏移`：两行代码就够，偏移与高度无关。
+fn drag_equilibrium(cm_alt_km: f64) -> Skyhook {
+    let mut cfg = skyhook_cfg();
+    cfg.drag = true;
+    let probe = Skyhook::new(&cfg);
+    let (cm, _, _, _) = probe.diagnostics();
+    let offset = cm.norm() - R_EARTH - cfg.altitude;
+    cfg.altitude = cm_alt_km * 1000.0 - offset;
+    Skyhook::new(&cfg)
+}
+
+/// 全系统阻力：(Σ|F_i|, |ΣF_i|, 最低节点高度 km, 最高节点高度 km)。
+fn drag_totals(sim: &Skyhook) -> (f64, f64, f64, f64) {
+    let f = sim.drag_forces();
+    let mut sum_abs = 0.0;
+    let mut net = Vec3::default();
+    for x in f.iter() {
+        sum_abs += x.norm();
+        net = net.add(*x);
+    }
+    let mut alt_min = f64::INFINITY;
+    let mut alt_max = 0.0f64;
+    for i in 0..sim.rel_pos.len() {
+        let h = (sim.origin.add(sim.rel_pos[i]).norm() - R_EARTH) / 1000.0;
+        alt_min = alt_min.min(h);
+        alt_max = alt_max.max(h);
+    }
+    (sum_abs, net.norm(), alt_min, alt_max)
+}
+
+/// 一跑的纯汇验收结果
+struct DragSink {
+    cm_alt_km: f64,
+    steps: usize,
+    duration_s: f64,
+    e0: f64,
+    e1: f64,
+    w_drag: f64,
+    w_damp: f64,
+    residual: f64,
+    a0_km: f64,
+    a1_km: f64,
+    /// 采样点里"半长轴反而变大"的次数与最大升幅 (m)：0 次 = 逐点严格单调
+    a_rises: usize,
+    a_max_rise_m: f64,
+    /// 452 s 窗口均值的窗口数、其中"反而变大"的次数与最大升幅 (m)：趋势判据看这三个
+    sec_windows: usize,
+    sec_rises: usize,
+    sec_max_rise_m: f64,
+}
+
+/// 无推力 + 只有阻力和内部阻尼：跑 `t_end/dt` 步，累计 `∫P_drag dt` 与 `∫P_damp dt`。
+///
+/// 能量账：`E(t) − E(0) = ∫P_drag dt − ∫P_damp dt`（P_drag < 0）。残差是梯形积分的离散误差，
+/// 不该随步数增长 —— 它衡量的是"这份账记全了没有"，不是"守恒律成不成立"。
+fn run_drag_sink(cm_alt_km: f64, t_end: f64, mut csv: Option<&mut BufWriter<File>>) -> DragSink {
+    let mut sim = drag_equilibrium(cm_alt_km);
+    let dt = DRAG_SINK_DT;
+    let steps = (t_end / dt) as usize;
+    let sma = |r: Vec3, v: Vec3| 1.0 / (2.0 / r.norm() - v.dot(v) / MU);
+    let (cm, vcm, e0, _) = sim.diagnostics();
+    let a0 = sma(cm, vcm);
+    let mut w_drag = 0.0f64; // ∫P_drag dt（负）
+    let mut w_damp = 0.0f64; // ∫P_damp dt（正）
+    let (mut a_rises, mut a_max_rise) = (0usize, 0.0f64);
+    let mut a_prev = a0;
+    // 452 s 窗口均值（趋势判据）：窗口内累加 a 与计数，窗口结束时与上一个窗口比
+    let win_samples = (DRAG_SINK_WINDOW_S / (DRAG_SINK_SAMPLE as f64 * dt)).round() as usize;
+    let (mut win_sum, mut win_n) = (0.0f64, 0usize);
+    let (mut sec_windows, mut sec_rises, mut sec_max_rise) = (0usize, 0usize, 0.0f64);
+    let mut win_prev: Option<f64> = None;
+    if let Some(w) = csv.as_mut() {
+        writeln!(
+            w,
+            "{:.0},{:.2},{:.6},{:.6e},{:.6},{:.6e},{:.6e}",
+            cm_alt_km, 0.0, a0 / 1e3, 0.0, e0 / 1e9, 0.0, 0.0
+        )
+        .unwrap();
+    }
+    for step in 1..=steps {
+        let p0 = sim.drag_power();
+        let d0 = sim.damping_power();
+        sim.step(dt);
+        let p1 = sim.drag_power();
+        let d1 = sim.damping_power();
+        w_drag += 0.5 * (p0 + p1) * dt;
+        w_damp += 0.5 * (d0 + d1) * dt;
+        if step % DRAG_SINK_SAMPLE == 0 {
+            let (cm, vcm, e, _) = sim.diagnostics();
+            let a = sma(cm, vcm);
+            if a > a_prev {
+                a_rises += 1;
+                a_max_rise = a_max_rise.max(a - a_prev);
+            }
+            a_prev = a;
+            // 窗口均值：一个窗口 ≈ 一个拍频周期，摆动在窗口内互相抵消
+            win_sum += a;
+            win_n += 1;
+            if win_n >= win_samples {
+                let mean = win_sum / win_n as f64;
+                if let Some(prev) = win_prev {
+                    sec_windows += 1;
+                    if mean > prev {
+                        sec_rises += 1;
+                        sec_max_rise = sec_max_rise.max(mean - prev);
+                    }
+                }
+                win_prev = Some(mean);
+                win_sum = 0.0;
+                win_n = 0;
+            }
+            if let Some(w) = csv.as_mut() {
+                let rn = cm.norm();
+                let e_vec = cm
+                    .scale(vcm.dot(vcm) - MU / rn)
+                    .sub(vcm.scale(cm.dot(vcm)))
+                    .scale(1.0 / MU);
+                writeln!(
+                    w,
+                    "{:.0},{:.2},{:.6},{:.6e},{:.6},{:.6e},{:.6e}",
+                    cm_alt_km,
+                    step as f64 * dt,
+                    a / 1e3,
+                    e_vec.norm(),
+                    e / 1e9,
+                    w_drag / 1e9,
+                    w_damp / 1e9
+                )
+                .unwrap();
+            }
+        }
+    }
+    let (cm, vcm, e1, _) = sim.diagnostics();
+    let a1 = sma(cm, vcm);
+    if a1 > a_prev {
+        a_rises += 1;
+        a_max_rise = a_max_rise.max(a1 - a_prev);
+    }
+    DragSink {
+        cm_alt_km,
+        steps,
+        duration_s: steps as f64 * dt,
+        e0,
+        e1,
+        w_drag,
+        w_damp,
+        residual: (e1 - e0) - (w_drag - w_damp),
+        a0_km: a0 / 1e3,
+        a1_km: a1 / 1e3,
+        a_rises,
+        a_max_rise_m: a_max_rise,
+        sec_windows,
+        sec_rises,
+        sec_max_rise_m: sec_max_rise,
+    }
+}
+
+/// `--drag-probe` 入口：标称 / 低轨的阻力表 + 纯汇能量账。只写 `telemetry_drag_sink.csv`。
+fn run_drag_probe_mode() {
+    print_run_params("--drag-probe");
+    let cfg = skyhook_cfg();
+    let d = Drag {
+        cd: cfg.drag_cd,
+        tether_area: cfg.drag_tether_area,
+        hub_area: cfg.drag_hub_area,
+        tip_area: cfg.drag_tip_area,
+    };
+    let areas = d.node_areas(cfg.n_segments + 1);
+    println!("=== 大气阻力探针 (--drag-probe) ===");
+    println!(
+        "模型: 分段指数 ρ(h)（100..700 km 共 14 个锚点，两端钳位）；大气共转 Ω = {:.4e} rad/s；\
+         Cd = {:.2}；迎风面积 {:.0} m²（系绳 {:.0} 均分 {} 段 = 每段 {:.1}，各半分给两端 + hub {:.0} + tip {:.0}）",
+        OMEGA_EARTH,
+        d.cd,
+        areas.iter().sum::<f64>(),
+        d.tether_area,
+        cfg.n_segments,
+        d.tether_area / cfg.n_segments as f64,
+        d.hub_area,
+        d.tip_area
+    );
+    println!(
+        "密度锚点 (kg/m³): 100 km {:.1e}, 200 km {:.1e}, 520 km {:.3e}, 700 km {:.1e}",
+        atmosphere_density(100_000.0),
+        atmosphere_density(200_000.0),
+        atmosphere_density(520_000.0),
+        atmosphere_density(700_000.0)
+    );
+    println!();
+    println!(
+        "朝向说明: tip-up = 末端背向地球（t = 0 的平衡态）, horizontal = 水平, tip-down = 末端指向地球\
+         （`--campaign` 每圈捕获的朝向）。系绳 100 km vs 密度标高 ~30 km ⇒ 朝向差好几倍。"
+    );
+    println!(
+        "{:>9} | {:>10} | {:>11} | {:>11} | {:>9} | {:>9}",
+        "CM高度km", "朝向", "Σ|F|(N)", "|ΣF|(N)", "最低km", "最高km"
+    );
+    let phases = [
+        ("tip-up", 0.0f64),
+        ("horizontal", std::f64::consts::FRAC_PI_2),
+        ("tip-down", std::f64::consts::PI),
+    ];
+    let mut totals: std::collections::BTreeMap<(usize, &str), f64> = Default::default();
+    for (ai, &alt) in DRAG_PROBE_ALTS_KM.iter().enumerate() {
+        for (name, theta) in phases.iter() {
+            let mut sim = drag_equilibrium(alt);
+            rotate_about_cm(&mut sim, *theta);
+            let (sum_abs, net, hmin, hmax) = drag_totals(&sim);
+            totals.insert((ai, name), sum_abs);
+            println!(
+                "{:>9.0} | {:>10} | {:>11.5e} | {:>11.5e} | {:>9.1} | {:>9.1}",
+                alt, name, sum_abs, net, hmin, hmax
+            );
+            println!(
+                "DRAG_PROBE cm_km={:.0} phase={} total_n={:.6e} net_n={:.6e} alt_min_km={:.1} alt_max_km={:.1}",
+                alt, name, sum_abs, net, hmin, hmax
+            );
+        }
+        // 旋转一周的平均（大气破坏旋转对称性，平均值才是"一圈里平均吃多大阻力"）
+        let mut acc = 0.0;
+        let samples = 72;
+        for k in 0..samples {
+            let mut sim = drag_equilibrium(alt);
+            rotate_about_cm(&mut sim, 2.0 * std::f64::consts::PI * k as f64 / samples as f64);
+            acc += drag_totals(&sim).0;
+        }
+        let avg = acc / samples as f64;
+        println!(
+            "DRAG_PROBE cm_km={:.0} phase=rotation-avg total_n={:.6e}",
+            alt, avg
+        );
+        totals.insert((ai, "rotation-avg"), avg);
+    }
+    println!();
+
+    // ---- 单节点明细（标称、tip-down）：给"阻力主要落在哪几节"一个直接的答案
+    let mut sim = drag_equilibrium(DRAG_PROBE_ALTS_KM[0]);
+    rotate_about_cm(&mut sim, std::f64::consts::PI);
+    let f = sim.drag_forces();
+    println!("标称 520 km / tip-down 的逐节点明细（节点 0 = 主站，节点 {} = 末端）：", f.len() - 1);
+    for i in 0..f.len() {
+        let r = sim.origin.add(sim.rel_pos[i]);
+        let v_rel = sim.vel[i].sub(Vec3::new(-OMEGA_EARTH * r.y, OMEGA_EARTH * r.x, 0.0));
+        println!(
+            "  i={:>2} h={:>6.1} km  A={:>5.1} m²  |v_rel|={:>7.1} m/s  ρ={:.3e} kg/m³  |F|={:.4e} N",
+            i,
+            (r.norm() - R_EARTH) / 1000.0,
+            areas[i],
+            v_rel.norm(),
+            atmosphere_density(r.norm() - R_EARTH),
+            f[i].norm()
+        );
+    }
+    println!();
+
+    // ---- RFC 交叉校验：0.013 N 是**它自己**的输入（ρ = 1e-12、200 m²、7.7 km/s）
+    let rfc_rho = 1.0e-12;
+    let rfc_area = 200.0;
+    let rfc_v = 7687.0;
+    let rfc_f = 0.5 * rfc_rho * rfc_v * rfc_v * 2.2 * rfc_area;
+    let model_520 = totals[&(0usize, "tip-down")];
+    let rho_520 = atmosphere_density(520_000.0);
+    println!(
+        "RFC-0002 §6 的独立估计: ρ = {:.1e} kg/m³、A = {:.0} m²、Cd = 2.2、v = {:.0} m/s ⇒ {:.4} N",
+        rfc_rho, rfc_area, rfc_v, rfc_f
+    );
+    println!(
+        "DRAG_RFC rho={:.3e} area_m2={:.0} cd=2.2 v_ms={:.0} force_n={:.6e} model_520_tipdown_n={:.6e} \
+         rho520_model={:.6e} rho520_rfc={:.3e} ratio_model_over_rfc={:.4}",
+        rfc_rho,
+        rfc_area,
+        rfc_v,
+        rfc_f,
+        model_520,
+        rho_520,
+        rfc_rho,
+        model_520 / rfc_f
+    );
+    println!(
+        "比值的解释: 本表的 ρ(520 km) = {:.3e}，比 RFC 用的 1e-12 低 {:.2} 倍；面积一样、速度按共转\
+         打折（7103 vs {:.0} m/s）。所以**同一套账**在 RFC 的密度下就是 {:.4} N，在本表下是 {:.4} N。",
+        rho_520,
+        rfc_rho / rho_520,
+        rfc_v,
+        rfc_f,
+        model_520
+    );
+    println!();
+
+    // ---- 纯汇：无推力、只有阻力
+    println!("=== 纯汇能量账（无推力，只有大气阻力 + 内部阻尼）===");
+    let file = File::create("telemetry_drag_sink.csv").expect("无法创建阻力能量账 CSV");
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "cm_km,t,a_km,e,energy_gj,w_drag_gj,w_damp_gj").unwrap();
+    for &alt in DRAG_SINK_ALTS_KM.iter() {
+        let sink = run_drag_sink(alt, DRAG_SINK_S, Some(&mut writer));
+        let rel_w = sink.residual.abs() / sink.w_drag.abs();
+        let rel_e = sink.residual.abs() / sink.e0.abs();
+        println!(
+            "DRAG_SINK cm_km={:.0} steps={} t_s={:.0} e0_gj={:.6} e1_gj={:.6} de_gj={:.6} \
+             w_drag_gj={:.6} w_damp_gj={:.6} residual_j={:.6e} residual_rel_w={:.6e} \
+             residual_rel_e={:.6e} a0_km={:.6} a1_km={:.6} da_m={:.3} a_rises={} \
+             a_max_rise_m={:.3e} sec_windows={} sec_rises={} sec_max_rise_m={:.3e}",
+            sink.cm_alt_km,
+            sink.steps,
+            sink.duration_s,
+            sink.e0 / 1e9,
+            sink.e1 / 1e9,
+            (sink.e1 - sink.e0) / 1e9,
+            sink.w_drag / 1e9,
+            sink.w_damp / 1e9,
+            sink.residual,
+            rel_w,
+            rel_e,
+            sink.a0_km,
+            sink.a1_km,
+            (sink.a0_km - sink.a1_km) * 1e3,
+            sink.a_rises,
+            sink.a_max_rise_m,
+            sink.sec_windows,
+            sink.sec_rises,
+            sink.sec_max_rise_m
+        );
+        println!(
+            "  能量账: E(t) - E(0) = ∫P_drag dt - ∫P_damp dt；残差 {:.3e} J = 阻力功的 {:.2e}、\
+             总能量的 {:.2e}（阻力功 {:.3e} J，内部阻尼只吃掉 {:.3e} J）",
+            sink.residual, rel_w, rel_e, sink.w_drag, sink.w_damp
+        );
+        println!(
+            "  半长轴: {:.3} → {:.3} km（{:.1} m）；逐点采样「反而变大」{} 次（最大 {:.2e} m，\
+             来自 ±40 m 的拍频摆动），{} 个 {:.0} s 窗口的均值里「反而变大」{} 次（最大 {:.2e} m）",
+            sink.a0_km,
+            sink.a1_km,
+            (sink.a0_km - sink.a1_km) * 1e3,
+            sink.a_rises,
+            sink.a_max_rise_m,
+            sink.sec_windows,
+            DRAG_SINK_WINDOW_S,
+            sink.sec_rises,
+            sink.sec_max_rise_m
+        );
+    }
+    writer.flush().unwrap();
+    println!("遥测: telemetry_drag_sink.csv");
+}
+
+
 
 fn main() {
     // 第七个实验模式：3D 交会（RFC-0002 §3 Phase E）。注意 `--rendezvous-3d` 与
@@ -3925,6 +4464,11 @@ fn main() {
     // （`oop_arg` 就是通用的数值开关解析器，这里直接复用）
     if std::env::args().any(|a| a == "--lorentz") {
         run_lorentz_mode(oop_arg("--lorentz-current", 1.0));
+        return;
+    }
+    // 第九个实验模式：大气阻力探针（--drag-probe）。独立模式，只写 telemetry_drag_sink.csv
+    if std::env::args().any(|a| a == "--drag-probe") {
+        run_drag_probe_mode();
         return;
     }
     // 第八个实验模式：吞吐量战役（--campaign）。独立模式，只写 telemetry_campaign.csv

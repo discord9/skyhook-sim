@@ -6,13 +6,16 @@
   1. 表格 6 档载荷 = {100, 250, 500, 1000, 2000, 4000} kg，每档 0 ≤ 圈数 ≤ 20；
   2. 通过量只在"存活"的行里有值，且等于 mass × 86400/419（t/天），失效行写 `-`；
   3. 至少一档跑满 20 圈（存活）、至少一档失效 —— 否则说明边界根本没被扫到；
-  4. 失效模式必须落在分类集合 {轨道衰减, 松弛超时, 张力超限, 数值失稳} 里；
+  4. 失效模式必须落在分类集合 {大气进入, 松弛超时, 张力超限, 数值失稳} 里；
      **数值失稳是要被报告的发现**，不是可以藏起来的东西（这里会单独打一行 FINDING）；
   5. 结论行 `可持续载荷 ≈ X kg/圈（Y t/天），受限于 Z` 的 X 必须是最大的存活档、
      Y 必须等于该档的通过量、Z 必须是它上面第一个失效档的失效模式；
   6. `telemetry_campaign.csv` 的表头逐字一致，每行对应表格里的一圈：
      逐质量的圈号必须是 1..n 连续，行数与表格的圈数一致；数值有限、非负；
-  7. 轨道衰减这一档的末态半长轴高度必须真的掉到判据（350 km）以下，存活的必须还在上面；
+  7. **判据是"tip-down 时末端的近地点高度 < 120 km"**，不是半长轴：判 `大气进入` 的那一档
+     末端朝地高度必须真的低于 120 km，存活的必须还在上面；并且
+     `末端朝地高度 = 近地点高度 − 80 km`（系绳 100 km、质心在主站上方 20 km）必须逐行自洽，
+     `近地点高度 ≤ 半长轴高度`（近地点不可能高于 a）。半长轴只是**报告列**；
   8. 物理单调性：轻载荷撑的圈数不能比重载荷少（否则表格自相矛盾）。
 
 用法（先跑一次二进制，或直接跑本脚本——它会自己跑）：
@@ -33,8 +36,14 @@ CSV = os.path.join(ROOT, "telemetry_campaign.csv")
 MASSES = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0]
 CYCLES = 20
 TURN_S = 419.0
-DECAY_KM = 350.0
-FAIL_LABELS = ["轨道衰减", "松弛超时", "张力超限", "数值失稳"]
+ENTRY_KM = 120.0  # tip-down 时末端的近地点高度判据
+TIP_DROP_KM = 80.0  # 末端比质心低多少（系绳 100 km，质心在主站上方 20 km）
+# 表格列序（11 个 | 分隔的字段 = 12 列）
+COLS = [
+    "mass", "cycles", "throughput", "end_cm_km", "end_a_km", "perigee_km",
+    "tip_down_km", "peak_hub_kn", "max_thrust_n", "slack_s", "dv_ms", "fail",
+]
+FAIL_LABELS = ["大气进入", "松弛超时", "张力超限", "数值失稳"]
 SURVIVED = "存活"
 HEADLINE = "可持续载荷 ≈"
 CSV_COLS = ["mass_kg", "cycle", "t_cm_alt_km", "t_hub_max_kn", "slack_s", "dv_required_ms"]
@@ -72,24 +81,26 @@ def parse_table(stdout):
         if "|" not in s or "质量kg" in s:
             continue
         f = [x.strip() for x in s.split("|")]
-        if len(f) != 9:
+        if len(f) != len(COLS):
             continue
         try:
-            rows.append(
-                {
-                    "mass": float(f[0]),
-                    "cycles": int(f[1]),
-                    "throughput": f[2],
-                    "end_cm_km": float(f[3]),
-                    "end_a_km": float(f[4]),
-                    "peak_hub_kn": float(f[5]),
-                    "slack_s": float(f[6]),
-                    "dv_ms": float(f[7]),
-                    "fail": f[8],
-                }
-            )
+            d = {
+                "mass": float(f[0]),
+                "cycles": int(f[1]),
+                "throughput": f[2],
+                "end_cm_km": float(f[3]),
+                "end_a_km": float(f[4]),
+                "perigee_km": float(f[5]),
+                "tip_down_km": float(f[6]),
+                "peak_hub_kn": float(f[7]),
+                "max_thrust_n": float(f[8]),
+                "slack_s": float(f[9]),
+                "dv_ms": float(f[10]),
+                "fail": f[11],
+            }
         except ValueError:
             continue
+        rows.append(d)
     rows.sort(key=lambda r: r["mass"])
     return rows, headline
 
@@ -164,20 +175,34 @@ def main():
     ) if len(failed) > 1 else True
     check("重载荷不会比轻载荷撑得久", mono, "圈数 %s" % [(r["mass"], r["cycles"]) for r in failed])
 
-    # 衰减判据与末态半长轴自洽
+    # 近战场/近地点几何自洽
     for r in rows:
         tag = "%.0f kg" % r["mass"]
-        if r["fail"] == "轨道衰减":
+        check(
+            "%s 末端朝地高度 = 近地点 − %.0f km" % (tag, TIP_DROP_KM),
+            abs((r["perigee_km"] - r["tip_down_km"]) - TIP_DROP_KM) <= 0.2,
+            "近地点 %.1f, 末端 %.1f" % (r["perigee_km"], r["tip_down_km"]),
+        )
+        check(
+            "%s 近地点高度 ≤ 半长轴高度" % tag,
+            r["perigee_km"] <= r["end_a_km"] + 0.2,
+            "近地点 %.1f ≤ a %.1f" % (r["perigee_km"], r["end_a_km"]),
+        )
+
+    # 大气进入判据：判的是 tip-down 时末端的近地点，不是半长轴
+    for r in rows:
+        tag = "%.0f kg" % r["mass"]
+        if r["fail"] == "大气进入":
             check(
-                "%s 判轨道衰减时末态 a 高度 < %.0f km" % (tag, DECAY_KM),
-                r["end_a_km"] < DECAY_KM,
-                "末态 a = %.1f km" % r["end_a_km"],
+                "%s 判大气进入时末端朝地高度 < %.0f km" % (tag, ENTRY_KM),
+                r["tip_down_km"] < ENTRY_KM,
+                "末端朝地 %.1f km（a = %.1f km 只是报告列）" % (r["tip_down_km"], r["end_a_km"]),
             )
         elif r["fail"] == SURVIVED:
             check(
-                "%s 存活且仍高于衰减门槛" % tag,
-                r["end_a_km"] >= DECAY_KM,
-                "末态 a = %.1f km" % r["end_a_km"],
+                "%s 存活且末端仍在 %.0f km 以上" % (tag, ENTRY_KM),
+                r["tip_down_km"] >= ENTRY_KM,
+                "末端朝地 %.1f km" % r["tip_down_km"],
             )
 
     # 结论行
